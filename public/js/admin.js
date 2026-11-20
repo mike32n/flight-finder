@@ -111,7 +111,79 @@
     );
   }
 
-  function createPolicyControl(field, plan, value) {
+  function protectNumericInputFromWheel(event) {
+    const control = event.currentTarget;
+
+    if (document.activeElement !== control || event.defaultPrevented) {
+      return;
+    }
+
+    if (event.ctrlKey || event.metaKey || !event.cancelable) {
+      // Chromium can step a number during a zoom gesture; cancel only that edit.
+      const preventStep = (inputEvent) => inputEvent.preventDefault();
+      const cleanup = () => {
+        control.removeEventListener("beforeinput", preventStep);
+        control.removeEventListener("keydown", cleanup);
+      };
+      control.addEventListener("beforeinput", preventStep, { once: true });
+      control.addEventListener("keydown", cleanup, { once: true });
+      setTimeout(cleanup, 0);
+      return;
+    }
+
+    event.preventDefault();
+
+    const style = getComputedStyle(control);
+    const lineHeight =
+      Number.parseFloat(style.lineHeight) || Number.parseFloat(style.fontSize);
+    const deltas =
+      event.shiftKey && event.deltaX === 0
+        ? { X: event.deltaY, Y: 0 }
+        : { X: event.deltaX, Y: event.deltaY };
+
+    for (const axis of ["X", "Y"]) {
+      let delta = deltas[axis];
+
+      if (event.deltaMode === WheelEvent.DOM_DELTA_LINE) delta *= lineHeight;
+
+      let pageUnits = event.deltaMode === WheelEvent.DOM_DELTA_PAGE;
+      const position = axis === "X" ? "scrollLeft" : "scrollTop";
+      const extent = axis === "X" ? "scrollWidth" : "scrollHeight";
+      const size = axis === "X" ? "clientWidth" : "clientHeight";
+
+      for (
+        let node = control.parentElement;
+        node && delta;
+        node = node.parentElement
+      ) {
+        const nodeStyle = getComputedStyle(node);
+        const overflow = nodeStyle[`overflow${axis}`];
+        const isRoot = node === document.scrollingElement;
+
+        if (
+          !isRoot &&
+          (!["auto", "scroll"].includes(overflow) || node[extent] <= node[size])
+        ) {
+          continue;
+        }
+
+        if (pageUnits) {
+          delta *= node[size];
+          pageUnits = false;
+        }
+
+        const before = node[position];
+        node[position] += delta;
+        delta -= node[position] - before;
+
+        if (["contain", "none"].includes(nodeStyle[`overscrollBehavior${axis}`])) {
+          break;
+        }
+      }
+    }
+  }
+
+  function createPolicyControl(field, plan, value, numericLimits) {
     const control = document.createElement(
       field.type === "weekday" ? "select" : "input",
     );
@@ -138,15 +210,19 @@
     } else {
       control.type = "number";
       control.min = "1";
+      control.max = String(numericLimits[field.key]);
       control.step = "1";
       control.required = true;
       control.value = String(value);
+      control.addEventListener("wheel", protectNumericInputFromWheel, {
+        passive: false,
+      });
     }
 
     return control;
   }
 
-  function renderPolicies(policies) {
+  function renderPolicies(policies, numericLimits) {
     const fragment = document.createDocumentFragment();
 
     for (const field of fields) {
@@ -161,7 +237,12 @@
         const cell = document.createElement("td");
 
         cell.appendChild(
-          createPolicyControl(field, plan, policies[plan][field.key]),
+          createPolicyControl(
+            field,
+            plan,
+            policies[plan][field.key],
+            numericLimits,
+          ),
         );
         row.appendChild(cell);
       }
@@ -270,6 +351,8 @@
     status.hidden = false;
 
     let token;
+    let errorMessage =
+      "Plan policies could not be loaded. Please reload to try again.";
 
     try {
       token = localStorage.getItem("authToken");
@@ -314,7 +397,32 @@
         throw new Error("Invalid plan policy response.");
       }
 
-      renderPolicies(data.policies);
+      errorMessage =
+        "Numeric input limits could not be loaded. Please reload to try again.";
+
+      const configResponse = await fetch("/config", { cache: "no-store" });
+
+      if (!isCurrentAccess(version, token)) return;
+      if (!configResponse.ok) throw new Error("Configuration request failed.");
+
+      const config = await configResponse.json();
+
+      if (!isCurrentAccess(version, token)) return;
+
+      const numericLimits = {
+        maxDestinations: config?.destinations?.maxSelected,
+        fixedNights: config?.search?.maxNights,
+      };
+
+      if (
+        !Object.values(numericLimits).every(
+          (value) => Number.isSafeInteger(value) && value >= 1,
+        )
+      ) {
+        throw new Error("Invalid numeric input limits.");
+      }
+
+      renderPolicies(data.policies, numericLimits);
 
       canEdit = true;
       setControlsDisabled(false);
@@ -326,9 +434,7 @@
     } catch {
       if (!isCurrentAccess(version, token)) return;
 
-      showError(
-        "Plan policies could not be loaded. Please reload to try again.",
-      );
+      showError(errorMessage);
       return true;
     }
   }

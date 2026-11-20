@@ -182,7 +182,7 @@ test.describe("Administration", () => {
     await admin.expectSaveRequestCount(1);
   });
 
-  test("TC-ADMIN-07 | should retain edited values after a validation error", async () => {
+  test("TC-ADMIN-07 | should retain edited values after a server validation error", async () => {
     await admin.setAuthToken();
     await admin.mockPoliciesResponse(200, {
       success: true,
@@ -201,7 +201,7 @@ test.describe("Administration", () => {
 
     await common.fill(
       admin.getPolicyControl("Maximum destinations", "registered"),
-      "999",
+      "5",
     );
 
     await common.click(admin.getSaveButton("registered"));
@@ -210,10 +210,15 @@ test.describe("Administration", () => {
 
     await common.expectValue(
       admin.getPolicyControl("Maximum destinations", "registered"),
-      "999",
+      "5",
     );
 
     await common.expectEnabled(admin.getSaveButton("registered"));
+    await admin.expectSaveRequestCount(1);
+    await admin.expectSavedPolicy("registered", {
+      ...planDefaults.registered,
+      maxDestinations: 5,
+    });
   });
 
   test("TC-ADMIN-08 | should hide configuration when admin access is revoked before saving", async () => {
@@ -289,4 +294,162 @@ test.describe("Administration", () => {
 
     await admin.expectSaveRequestCount(1);
   });
+
+  for (const entry of [
+    { name: "standalone", path: "admin.html" },
+    { name: "embedded", path: "#admin" },
+  ]) {
+    test.describe(`Numeric inputs (${entry.name})`, () => {
+      test.use({ viewport: { width: 1280, height: 650 } });
+
+      test.beforeEach(async () => {
+        await admin.setAuthToken();
+        await admin.mockAdminSession();
+        await flightFinder.mockSearchAccess("premium");
+        await admin.mockPoliciesResponse(200, {
+          success: true,
+          policies: planDefaults,
+        });
+        await admin.mockSaveResponse();
+      });
+
+      test("TC-ADMIN-11 | should apply numeric constraints and save valid boundaries", async () => {
+        await common.openPage(`${Env.test}${entry.path}`);
+        await admin.expectNumericConstraints();
+
+        for (const [maxDestinations, fixedNights] of [[1, 1], [5, 30]]) {
+          await admin.saveNumericBoundaries(maxDestinations, fixedNights);
+          await admin.expectSavedPolicy("registered", {
+            ...planDefaults.registered,
+            maxDestinations,
+            fixedNights,
+          });
+        }
+        await admin.expectSaveRequestCount(2);
+      });
+
+      test("TC-ADMIN-12 | should block invalid numeric values before saving", async () => {
+        await common.openPage(`${Env.test}${entry.path}`);
+        await admin.expectNumericConstraints();
+        await admin.expectInvalidNumbersBlocked();
+        await admin.expectSaveRequestCount(0);
+      });
+
+      test("TC-ADMIN-13 | should preserve native keyboard numeric changes", async () => {
+        await common.openPage(`${Env.test}${entry.path}`);
+        await admin.expectNumericConstraints();
+        await admin.expectNumericKeyboardChanges();
+      });
+
+      for (const focused of [true, false]) {
+        for (const layout of [
+          { width: 1280, axis: "Y" },
+          { width: 390, axis: "Y" },
+          { width: 390, axis: "X" },
+        ] as const) {
+          test.describe(
+            `Wheel ${focused ? "focused" : "unfocused"} ${layout.width} ${layout.axis}`,
+            () => {
+              test.use({ viewport: { width: layout.width, height: 650 } });
+
+              test("TC-ADMIN-14 | should preserve values and scroll with real wheel input", async () => {
+                await common.openPage(`${Env.test}${entry.path}`);
+                await admin.expectNumericConstraints();
+                await admin.expectWheelScrolling(
+                  focused,
+                  layout.width,
+                  layout.axis,
+                );
+              });
+            },
+          );
+        }
+      }
+
+      test.describe("Fixed nights wheel", () => {
+        test.use({ viewport: { width: 1280, height: 900 } });
+
+        test("TC-ADMIN-14-NIGHTS | should preserve focused fixed nights while scrolling", async () => {
+          await common.openPage(`${Env.test}${entry.path}`);
+          await admin.expectNumericConstraints();
+          await admin.expectWheelScrolling(
+            true,
+            1280,
+            "Y",
+            "Fixed nights (when locked)",
+          );
+        });
+      });
+
+      test("TC-ADMIN-15 | should normalize wheel units and leave zoom gestures uncancelled", async () => {
+        await common.openPage(`${Env.test}${entry.path}`);
+        await admin.expectNumericConstraints();
+        await admin.expectWheelUnitsAndZoom();
+      });
+
+      test("TC-ADMIN-16 | should wait for numeric configuration before enabling Admin controls", async () => {
+        const held = await admin.holdAdminConfig();
+        try {
+          await common.openPage(`${Env.test}${entry.path}`);
+          await held.waitUntilRequested();
+          await admin.expectConstraintsUnavailable();
+          await common.expectText(admin.status, "Loading plan policies...");
+        } finally {
+          held.release();
+        }
+        await admin.expectNumericConstraints();
+      });
+
+      test("TC-ADMIN-17 | should obtain numeric maxima from configuration rather than frontend constants", async () => {
+        await admin.mockConfigResponse(200, {
+          destinations: { maxSelected: 4 },
+          search: { maxNights: 12 },
+        });
+        await common.openPage(`${Env.test}${entry.path}`);
+        await admin.expectNumericConstraints(4, 12);
+      });
+
+      for (const failure of [
+        { name: "HTTP error", status: 500, body: {} },
+        { name: "network error", status: "network", body: undefined },
+        { name: "invalid JSON", status: 200, body: "{" },
+        {
+          name: "missing destinations limit",
+          status: 200,
+          body: { search: { maxNights: 30 } },
+        },
+        {
+          name: "missing nights limit",
+          status: 200,
+          body: { destinations: { maxSelected: 5 } },
+        },
+        {
+          name: "fractional limit",
+          status: 200,
+          body: {
+            destinations: { maxSelected: 1.5 },
+            search: { maxNights: 30 },
+          },
+        },
+        {
+          name: "nonpositive limit",
+          status: 200,
+          body: {
+            destinations: { maxSelected: 5 },
+            search: { maxNights: 0 },
+          },
+        },
+      ] as const) {
+        test(`TC-ADMIN-18-${failure.name} | should prevent editing and saving without numeric limits`, async () => {
+          await admin.mockConfigResponse(failure.status, failure.body);
+          await common.openPage(`${Env.test}${entry.path}`);
+          await common.expectText(
+            admin.status,
+            "Numeric input limits could not be loaded. Please reload to try again.",
+          );
+          await admin.expectConstraintsUnavailable();
+        });
+      }
+    });
+  }
 });
