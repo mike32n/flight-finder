@@ -528,6 +528,7 @@ function renderAuthUI() {
 
   if (adminLink) {
     adminLink.hidden = authUser?.isAdmin !== true;
+    if (adminLink.hidden) window.invalidateAdminView?.();
   }
   const container = document.getElementById("auth-container");
 

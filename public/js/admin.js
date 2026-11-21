@@ -13,6 +13,10 @@
   let pageActive = true;
   let policiesLoaded = false;
   let policyLoadPromise = null;
+  let baselinePolicies = null;
+  let policyToken = null;
+  let policySession = null;
+  let activeSave = null;
   const embedded = document.getElementById("admin-view") !== null;
 
   const weekdays = [
@@ -190,7 +194,7 @@
 
     control.id = `${plan}-${field.key}`;
     control.name = field.key;
-    control.setAttribute("form", `policy-form-${plan}`);
+    control.setAttribute("form", "policy-form");
     control.setAttribute("aria-label", `${planLabels[plan]}: ${field.label}`);
 
     if (field.type === "boolean") {
@@ -254,17 +258,22 @@
   }
 
   function resetAdminView() {
+    activeSave?.controller.abort();
+    activeSave = null;
     canEdit = false;
     isSaving = false;
+    policiesLoaded = false;
+    baselinePolicies = null;
+    policyToken = null;
+    policySession = null;
 
+    document.getElementById("admin-actions").hidden = true;
     document.getElementById("admin-content").hidden = true;
     setControlsDisabled(true);
     document.getElementById("plan-policies-body").replaceChildren();
 
-    document.querySelectorAll(".policy-save-status").forEach((status) => {
-      status.textContent = "";
-      delete status.dataset.state;
-    });
+    clearSaveStatus();
+    setSaveButtonLabel("Save");
   }
 
   function redirectToSearch({ expired = false } = {}) {
@@ -305,13 +314,57 @@
       .forEach((control) => {
         control.disabled = disabled;
       });
+    updateSaveButton(disabled);
   }
 
-  function showSaveStatus(plan, message, state) {
-    const status = document.getElementById(`${plan}-save-status`);
+  function showSaveStatus(message, state) {
+    const status = document.getElementById("policy-save-status");
 
     status.textContent = message;
     status.dataset.state = state;
+  }
+
+  function clearSaveStatus() {
+    const status = document.getElementById("policy-save-status");
+    status.textContent = "";
+    delete status.dataset.state;
+  }
+
+  function setSaveButtonLabel(label) {
+    document.querySelector("#save-policies .admin-save-label").textContent = label;
+  }
+
+  function getModifiedPlans() {
+    if (!baselinePolicies) return [];
+
+    return plans.filter((plan) => {
+      const policy = readPolicy(plan);
+      return fields.some(
+        (field) => policy[field.key] !== baselinePolicies[plan][field.key],
+      );
+    });
+  }
+
+  function updateSaveButton(disabled = false) {
+    document.getElementById("save-policies").disabled =
+      disabled || !canEdit || isSaving || getModifiedPlans().length === 0;
+  }
+
+  function hasCurrentPolicyAccess() {
+    return (
+      canEdit &&
+      policyToken === localStorage.getItem("authToken") &&
+      (!embedded ||
+        (isSessionContextCurrent(policySession) && authUser?.isAdmin === true))
+    );
+  }
+
+  function isCurrentSave(attempt) {
+    return (
+      activeSave === attempt &&
+      isCurrentAccess(attempt.version, attempt.token) &&
+      hasCurrentPolicyAccess()
+    );
   }
 
   function readPolicy(plan) {
@@ -423,11 +476,17 @@
       }
 
       renderPolicies(data.policies, numericLimits);
+      baselinePolicies = Object.fromEntries(
+        plans.map((plan) => [plan, { ...data.policies[plan] }]),
+      );
+      policyToken = token;
+      policySession = embedded ? getSessionContext() : null;
 
       canEdit = true;
       setControlsDisabled(false);
 
       status.hidden = true;
+      document.getElementById("admin-actions").hidden = false;
       document.getElementById("admin-content").hidden = false;
       policiesLoaded = true;
       return true;
@@ -440,7 +499,7 @@
   }
 
   async function initializeAdminView() {
-    if (policiesLoaded) return true;
+    if (policiesLoaded && hasCurrentPolicyAccess()) return true;
     if (policyLoadPromise) return policyLoadPromise;
 
     const loadPromise = loadPolicies({ redirectOnUnauthorized: false });
@@ -455,107 +514,167 @@
     }
   }
 
-  async function savePolicy(plan) {
+  async function savePolicies() {
     if (!canEdit || isSaving) return;
 
-    const version = accessVersion;
-    let token;
+    if (!hasCurrentPolicyAccess()) {
+      showError("Your access has changed. Please reload to try again.");
+      return;
+    }
 
-    const form = document.getElementById(`policy-form-${plan}`);
+    const modifiedPlans = getModifiedPlans();
+    if (modifiedPlans.length === 0) return;
 
-    if (!form.reportValidity()) return;
+    for (const plan of modifiedPlans) {
+      for (const field of fields) {
+        if (!document.getElementById(`${plan}-${field.key}`).reportValidity()) {
+          showSaveStatus(
+            "Check the highlighted settings. No changes were saved.",
+            "error",
+          );
+          return;
+        }
+      }
+    }
 
-    const policy = readPolicy(plan);
+    const policies = Object.fromEntries(
+      modifiedPlans.map((plan) => [plan, readPolicy(plan)]),
+    );
+    const attempt = {
+      version: accessVersion,
+      token: policyToken,
+      controller: new AbortController(),
+    };
+    const saved = [];
+    const failed = [];
 
+    activeSave = attempt;
     isSaving = true;
     setControlsDisabled(true);
-    showSaveStatus(plan, "Saving...", "saving");
 
     try {
-      token = localStorage.getItem("authToken");
+      for (const [index, plan] of modifiedPlans.entries()) {
+        if (!isCurrentSave(attempt)) return;
 
-      if (!token) {
-        redirectToSearch();
-        return;
+        showSaveStatus(
+          `Saving ${planLabels[plan]}...`,
+          "saving",
+        );
+
+        try {
+          const response = await fetch(`/api/admin/plan-policies/${plan}`, {
+            method: "PUT",
+            headers: {
+              Authorization: `Bearer ${attempt.token}`,
+              "Content-Type": "application/json",
+            },
+            body: JSON.stringify(policies[plan]),
+            cache: "no-store",
+            signal: attempt.controller.signal,
+          });
+
+          if (!isCurrentSave(attempt)) return;
+
+          if (response.status === 401) {
+            redirectToSearch({ expired: true });
+            return;
+          }
+
+          if (response.status === 403) {
+            showError("Admin access required.");
+            return;
+          }
+
+          const data = await response.json().catch(() => null);
+
+          if (!isCurrentSave(attempt)) return;
+
+          if (!response.ok) {
+            const message =
+              response.status >= 400 &&
+              response.status < 500 &&
+              typeof data?.message === "string"
+                ? data.message
+                : "Changes could not be saved. Please try again.";
+
+            failed.push(`${planLabels[plan]}: ${message}`);
+            continue;
+          }
+
+          if (
+            data?.success !== true ||
+            data.plan !== plan ||
+            !hasValidPolicy(data.policy)
+          ) {
+            throw new Error("Invalid save response.");
+          }
+
+          applyPolicy(plan, data.policy);
+          baselinePolicies[plan] = { ...data.policy };
+          saved.push(planLabels[plan]);
+        } catch {
+          if (!isCurrentSave(attempt)) return;
+
+          failed.push(
+            `${planLabels[plan]}: Save could not be confirmed. Reload to check or retry.`,
+            ...modifiedPlans
+              .slice(index + 1)
+              .map((pending) => `${planLabels[pending]}: Not attempted.`),
+          );
+          // Navigation can reject fetch before pagehide invalidates this attempt.
+          break;
+        }
       }
 
-      const response = await fetch(`/api/admin/plan-policies/${plan}`, {
-        method: "PUT",
-        headers: {
-          Authorization: `Bearer ${token}`,
-          "Content-Type": "application/json",
-        },
-        body: JSON.stringify(policy),
-        cache: "no-store",
-      });
-
-      if (!isCurrentAccess(version, token)) return;
-
-      if (response.status === 401) {
-        redirectToSearch({ expired: true });
-        return;
+      if (failed.length) {
+        showSaveStatus(
+          `${saved.length ? `Saved: ${saved.join(", ")}. ` : ""}Needs attention: ${failed.join(" ")}`,
+          "error",
+        );
+      } else {
+        clearSaveStatus();
+        setSaveButtonLabel("Saved");
       }
-
-      if (response.status === 403) {
-        showError("Admin access required.");
-        return;
-      }
-
-      const data = await response.json().catch(() => null);
-
-      if (!isCurrentAccess(version, token)) return;
-
-      if (!response.ok) {
-        const message =
-          response.status >= 400 &&
-          response.status < 500 &&
-          typeof data?.message === "string"
-            ? data.message
-            : "Changes could not be saved. Please try again.";
-
-        showSaveStatus(plan, message, "error");
-        return;
-      }
-
-      if (
-        data?.success !== true ||
-        data.plan !== plan ||
-        !hasValidPolicy(data.policy)
-      ) {
-        throw new Error("Invalid save response.");
-      }
-
-      applyPolicy(plan, data.policy);
-      showSaveStatus(plan, "Saved.", "success");
-    } catch {
-      if (!isCurrentAccess(version, token)) return;
-
-      showSaveStatus(
-        plan,
-        "Changes could not be saved. Please try again.",
-        "error",
-      );
     } finally {
-      if (version === accessVersion && pageActive) {
+      if (activeSave === attempt) {
+        const current = isCurrentSave(attempt);
+        activeSave = null;
         isSaving = false;
-        setControlsDisabled(!canEdit);
+        if (current) {
+          setControlsDisabled(!canEdit);
+        } else {
+          showError("Your access has changed. Please reload to try again.");
+        }
       }
     }
   }
 
   document.addEventListener("DOMContentLoaded", () => {
-    for (const plan of plans) {
-      document
-        .getElementById(`policy-form-${plan}`)
-        .addEventListener("submit", (event) => {
-          event.preventDefault();
-          void savePolicy(plan);
-        });
-    }
+    document.getElementById("policy-form").addEventListener("submit", (event) => {
+      event.preventDefault();
+      void savePolicies();
+    });
+
+    const onEdit = () => {
+      if (!canEdit || isSaving) return;
+      setSaveButtonLabel("Save");
+      clearSaveStatus();
+      updateSaveButton();
+    };
+    document.getElementById("plan-policies-body").addEventListener("input", onEdit);
+    document
+      .getElementById("plan-policies-body")
+      .addEventListener("change", onEdit);
   });
 
   if (embedded) {
     window.initializeAdminView = initializeAdminView;
+    window.invalidateAdminView = () => {
+      accessVersion++;
+      policyLoadPromise = null;
+      resetAdminView();
+    };
+    window.addEventListener("auth-changed", window.invalidateAdminView);
   }
 
   window.addEventListener("pageshow", () => {
@@ -567,6 +686,7 @@
     pageActive = false;
     accessVersion++;
     policiesLoaded = false;
+    policyLoadPromise = null;
 
     resetAdminView();
   });

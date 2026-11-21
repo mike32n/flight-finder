@@ -3,6 +3,7 @@
    ===================================================== */
 
 :root {
+  --auth-control-height: 32px;
   --bg: #ececec;
   --card: #fff;
   --surface: #fff;
@@ -267,7 +268,6 @@ h1 {
   --auth-item-gap: 8px;
   --auth-card-inline-padding: 8px;
   --auth-slot-width: 177.203125px; /* Reserved width shared by both authentication states. */
-  --auth-control-height: var(--header-corner-size);
 }
 
 #app-header .main-page-header {

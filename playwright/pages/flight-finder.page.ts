@@ -790,13 +790,10 @@ export default class MainPage {
 
     await expect(this.adminView).toBeHidden();
     await expect(this.adminView.locator("#admin-content")).toHaveCount(1);
-    await expect(this.adminView.locator("#policy-form-anonymous")).toHaveCount(
-      1,
-    );
-    await expect(this.adminView.locator("#policy-form-registered")).toHaveCount(
-      1,
-    );
-    await expect(this.adminView.locator("#policy-form-premium")).toHaveCount(1);
+    await expect(this.adminView.locator("form")).toHaveCount(1);
+    await expect(this.adminView.locator("#policy-form")).toHaveCount(1);
+    await expect(this.adminView.locator("#save-policies")).toHaveCount(1);
+    await expect(this.adminView.locator("#policy-save-status")).toHaveCount(1);
     await expect(this.adminView.locator("#plan-policies-table")).toHaveCount(1);
 
     const authModalOutsideApp = await this.appShell.evaluate((shell) => {

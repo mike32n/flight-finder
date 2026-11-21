@@ -168,10 +168,9 @@ test.describe("Administration", () => {
       true,
     );
 
-    await common.click(admin.getSaveButton("registered"));
+    await common.click(admin.saveButton);
 
-    await common.expectText(admin.getSaveStatus("registered"), "Saved.");
-    await common.expectEnabled(admin.getSaveButton("registered"));
+    await admin.expectSaveComplete();
 
     await admin.expectSavedPolicy("registered", {
       ...planDefaults.registered,
@@ -204,16 +203,16 @@ test.describe("Administration", () => {
       "5",
     );
 
-    await common.click(admin.getSaveButton("registered"));
+    await common.click(admin.saveButton);
 
-    await common.expectText(admin.getSaveStatus("registered"), message);
+    await admin.expectSaveFeedback(`Needs attention: Registered: ${message}`, "error");
 
     await common.expectValue(
       admin.getPolicyControl("Maximum destinations", "registered"),
       "5",
     );
 
-    await common.expectEnabled(admin.getSaveButton("registered"));
+    await common.expectEnabled(admin.saveButton);
     await admin.expectSaveRequestCount(1);
     await admin.expectSavedPolicy("registered", {
       ...planDefaults.registered,
@@ -235,7 +234,11 @@ test.describe("Administration", () => {
     await common.openPage(`${Env.test}admin.html`);
     await common.expectVisible(admin.content);
 
-    await common.click(admin.getSaveButton("registered"));
+    await common.fill(
+      admin.getPolicyControl("Maximum destinations", "registered"),
+      "2",
+    );
+    await common.click(admin.saveButton);
 
     await common.expectText(admin.status, "Admin access required.");
     await common.expectHidden(admin.content);
@@ -254,18 +257,21 @@ test.describe("Administration", () => {
     await common.openPage(`${Env.test}admin.html`);
     await common.expectVisible(admin.content);
 
-    await common.click(admin.getSaveButton("premium"));
-
-    await common.expectText(
-      admin.getSaveStatus("premium"),
-      "Changes could not be saved. Please try again.",
+    await common.fill(
+      admin.getPolicyControl("Maximum destinations", "premium"),
+      "2",
     );
-    await common.expectEnabled(admin.getSaveButton("premium"));
+    await common.click(admin.saveButton);
+
+    await admin.expectSaveFeedback(
+      "Needs attention: Premium: Changes could not be saved. Please try again.",
+      "error",
+    );
 
     await admin.mockSaveResponse();
-    await common.click(admin.getSaveButton("premium"));
+    await common.click(admin.saveButton);
 
-    await common.expectText(admin.getSaveStatus("premium"), "Saved.");
+    await admin.expectSaveComplete();
     await admin.expectSaveRequestCount(2);
   });
 
@@ -284,7 +290,11 @@ test.describe("Administration", () => {
     await common.openPage(`${Env.test}admin.html`);
     await common.expectVisible(admin.content);
 
-    await common.click(admin.getSaveButton("registered"));
+    await common.fill(
+      admin.getPolicyControl("Maximum destinations", "registered"),
+      "2",
+    );
+    await common.click(admin.saveButton);
 
     await common.expectURL(Env.test);
     await common.expectVisible(auth.loginButton);
@@ -299,7 +309,7 @@ test.describe("Administration", () => {
     { name: "standalone", path: "admin.html" },
     { name: "embedded", path: "#admin" },
   ]) {
-    test.describe(`Numeric inputs (${entry.name})`, () => {
+    test.describe(`Plan settings (${entry.name})`, () => {
       test.use({ viewport: { width: 1280, height: 650 } });
 
       test.beforeEach(async () => {
@@ -448,6 +458,301 @@ test.describe("Administration", () => {
             "Numeric input limits could not be loaded. Please reload to try again.",
           );
           await admin.expectConstraintsUnavailable();
+        });
+      }
+
+      for (const width of [320, 1280]) {
+        test.describe(`Save layout ${width}`, () => {
+          test.use({ viewport: { width, height: 900 } });
+          test("TC-ADMIN-19 | should show one naturally sized Save outside the table scroller", async () => {
+            await common.openPage(`${Env.test}${entry.path}`);
+            await admin.expectSingleSaveLayout();
+            await admin.expectNoChanges();
+          });
+        });
+      }
+
+      test("TC-ADMIN-20 | should issue no requests for unchanged or reverted edits", async () => {
+        await common.openPage(`${Env.test}${entry.path}`);
+        await common.expectVisible(admin.content);
+        await admin.expectNoChanges();
+
+        const destinations = admin.getPolicyControl("Maximum destinations", "registered");
+        const weekday = admin.getPolicyControl("Fixed weekday (when locked)", "registered");
+        const origin = admin.getPolicyControl("Choose departure airport", "registered");
+        await common.fill(destinations, "2");
+        await common.expectEnabled(admin.saveButton);
+        await common.fill(destinations, "3.0");
+        await admin.expectNoChanges();
+        await common.setChecked(origin, false);
+        await common.expectEnabled(admin.saveButton);
+        await common.setChecked(origin, true);
+        await admin.selectWeekday("registered", "1");
+        await common.expectEnabled(admin.saveButton);
+        await admin.selectWeekday("registered", "6");
+        await common.expectValue(weekday, "6");
+        await admin.expectNoChanges();
+        await admin.expectSavedPlans([]);
+      });
+
+      for (const changed of [
+        { plans: ["registered"] },
+        { plans: ["anonymous", "premium"] },
+        {
+          plans: ["anonymous", "registered", "premium"],
+        },
+      ] as const) {
+        test(`TC-ADMIN-21-${changed.plans.length} | should save only ${changed.plans.length} modified plans in order`, async () => {
+          await common.openPage(`${Env.test}${entry.path}`);
+          await common.expectVisible(admin.content);
+          for (const plan of changed.plans) {
+            await common.fill(
+              admin.getPolicyControl("Maximum destinations", plan),
+              "2",
+            );
+          }
+          await common.click(admin.saveButton);
+          await admin.expectSaveComplete();
+          await admin.expectSavedPlans([...changed.plans]);
+          await admin.expectNoChanges();
+          await admin.expectSavedPlans([...changed.plans]);
+        });
+      }
+
+      test("TC-ADMIN-22 | should validate every modified plan before issuing the first request", async () => {
+        await common.openPage(`${Env.test}${entry.path}`);
+        await common.expectVisible(admin.content);
+        await common.fill(admin.getPolicyControl("Maximum destinations", "anonymous"), "2");
+        await common.fill(admin.getPolicyControl("Fixed nights (when locked)", "premium"), "31");
+        await common.click(admin.saveButton);
+        await admin.expectValidationFailure("Fixed nights (when locked)", "premium");
+        await common.expectValue(admin.getPolicyControl("Maximum destinations", "anonymous"), "2");
+        await common.fill(admin.getPolicyControl("Fixed nights (when locked)", "premium"), "3");
+        await admin.expectFeedbackCleared();
+        await common.click(admin.saveButton);
+        await admin.expectSaveComplete();
+        await admin.expectSavedPlans(["anonymous", "premium"]);
+      });
+
+      test("TC-ADMIN-23 | should compare later edits against the successfully saved baseline", async () => {
+        await common.openPage(`${Env.test}${entry.path}`);
+        await common.expectVisible(admin.content);
+        const destinations = admin.getPolicyControl("Maximum destinations", "registered");
+        await common.fill(destinations, "2");
+        await common.click(admin.saveButton);
+        await admin.expectSaveComplete();
+        await common.fill(destinations, "3");
+        await admin.expectFeedbackCleared();
+        await common.expectEnabled(admin.saveButton);
+        await common.click(admin.saveButton);
+        await admin.expectSaveComplete();
+        await admin.expectSavedPolicy("registered", planDefaults.registered);
+        await admin.expectSavedPlans(["registered", "registered"]);
+      });
+
+      test("TC-ADMIN-24 | should retain failed edits and retry without resaving successful plans", async () => {
+        await admin.mockSaveResponses([{}, { status: 500 }, {}]);
+        await common.openPage(`${Env.test}${entry.path}`);
+        await common.expectVisible(admin.content);
+        for (const plan of ["anonymous", "registered", "premium"] as const) {
+          await common.fill(admin.getPolicyControl("Maximum destinations", plan), "2");
+        }
+        await common.click(admin.saveButton);
+        await admin.expectSaveFeedback(
+          "Saved: Anonymous, Premium. Needs attention: Registered: Changes could not be saved. Please try again.",
+          "error",
+        );
+        for (const plan of ["anonymous", "registered", "premium"] as const) {
+          await common.expectValue(admin.getPolicyControl("Maximum destinations", plan), "2");
+        }
+        await common.fill(admin.getPolicyControl("Maximum destinations", "anonymous"), "3");
+        await admin.expectFeedbackCleared();
+        await common.fill(admin.getPolicyControl("Maximum destinations", "anonymous"), "2");
+        await admin.mockSaveResponse();
+        await common.click(admin.saveButton);
+        await admin.expectSaveComplete();
+        await admin.expectSavedPlans(["anonymous", "registered", "premium", "registered"]);
+        await admin.expectNoChanges();
+
+        await common.fill(admin.getPolicyControl("Maximum destinations", "registered"), "3");
+        await admin.expectFeedbackCleared();
+        await admin.mockSaveResponse(500);
+        await common.click(admin.saveButton);
+        await admin.expectSaveFeedback(
+          "Needs attention: Registered: Changes could not be saved. Please try again.",
+          "error",
+        );
+      });
+
+      for (const failure of [
+        { name: "network failure", response: { status: "network" } },
+        {
+          name: "invalid success response",
+          response: { status: 200, body: { success: true, plan: "registered", policy: {} } },
+        },
+      ] as const) {
+        test(`TC-ADMIN-25-${failure.name} | should preserve the baseline when a save is not confirmed`, async () => {
+          await admin.mockSaveResponses([failure.response]);
+          await common.openPage(`${Env.test}${entry.path}`);
+          await common.expectVisible(admin.content);
+          const destinations = admin.getPolicyControl("Maximum destinations", "registered");
+          await common.fill(destinations, "2");
+          await common.click(admin.saveButton);
+          await admin.expectSaveFeedback(
+            "Needs attention: Registered: Save could not be confirmed. Reload to check or retry.",
+            "error",
+          );
+          await common.expectValue(destinations, "2");
+          await common.fill(destinations, "3");
+          await admin.expectNoChanges();
+          await common.fill(destinations, "2");
+          await admin.mockSaveResponse();
+          await common.click(admin.saveButton);
+          await admin.expectSaveComplete();
+          await admin.expectSavedPlans(["registered", "registered"]);
+        });
+      }
+
+      test("TC-ADMIN-26 | should serialize requests and block duplicate activation while a save is stalled", async () => {
+        await common.openPage(`${Env.test}${entry.path}`);
+        await common.expectVisible(admin.content);
+        await admin.installClock();
+        const held = await admin.holdNextSave();
+        try {
+          for (const plan of ["registered", "premium"] as const) {
+            await common.fill(admin.getPolicyControl("Maximum destinations", plan), "2");
+          }
+          await common.click(admin.saveButton);
+          await held.waitUntilRequested();
+          await admin.expectSaving("Registered");
+          await admin.advancePendingSaveClock();
+          await admin.expectSaving("Registered");
+          await admin.expectDuplicateActivationBlocked();
+          await admin.expectSavedPlans(["registered"]);
+        } finally {
+          held.release();
+        }
+        await held.waitUntilFinished();
+        await admin.expectSaveComplete();
+        await admin.expectSavedPlans(["registered", "premium"]);
+      });
+
+      for (const staleStatus of [200, 401, 403]) {
+        test(`TC-ADMIN-27-${staleStatus} | should ignore stale responses after a token change`, async () => {
+          await common.openPage(`${Env.test}${entry.path}`);
+          await common.expectVisible(admin.content);
+          const held = await admin.holdNextSave({ status: staleStatus });
+          try {
+            for (const plan of ["registered", "premium"] as const) {
+              await common.fill(admin.getPolicyControl("Maximum destinations", plan), "2");
+            }
+            await common.click(admin.saveButton);
+            await held.waitUntilRequested();
+            await admin.mockPoliciesResponse(200, {
+              success: true,
+              policies: {
+                ...planDefaults,
+                registered: { ...planDefaults.registered, maxDestinations: 4 },
+              },
+            });
+            await admin.changeTokenFromAnotherTab("replacement-admin-token");
+            await admin.expectRequestCount(2);
+            await admin.expectNumericConstraints();
+            await common.expectValue(admin.getPolicyControl("Maximum destinations", "registered"), "4");
+            await admin.expectNoChanges();
+          } finally {
+            held.release();
+          }
+          await held.waitUntilFinished();
+          await auth.expectAuthTokenPresent();
+          await admin.expectNoChanges();
+          await admin.expectSavedPlans(["registered"]);
+          await common.fill(admin.getPolicyControl("Maximum destinations", "registered"), "2");
+          await common.click(admin.saveButton);
+          await admin.expectSaveComplete();
+          await admin.expectSavedPolicy(
+            "registered",
+            { ...planDefaults.registered, maxDestinations: 2 },
+            "replacement-admin-token",
+          );
+        });
+      }
+
+      test("TC-ADMIN-28 | should reload a fresh baseline after leaving the document during a save", async () => {
+        await common.openPage(`${Env.test}${entry.path}`);
+        await common.expectVisible(admin.content);
+        const held = await admin.holdNextSave();
+        try {
+          for (const plan of ["registered", "premium"] as const) {
+            await common.fill(admin.getPolicyControl("Maximum destinations", plan), "2");
+          }
+          await common.click(admin.saveButton);
+          await held.waitUntilRequested();
+          await admin.mockPoliciesResponse(200, {
+            success: true,
+            policies: {
+              ...planDefaults,
+              registered: { ...planDefaults.registered, maxDestinations: 4 },
+            },
+          });
+          await common.openPage(`${Env.test}?admin-save-navigation=1`);
+          await common.expectHidden(admin.content);
+          await common.goBack();
+          await admin.expectNumericConstraints();
+          await common.expectValue(admin.getPolicyControl("Maximum destinations", "registered"), "4");
+          await admin.expectNoChanges();
+        } finally {
+          held.release();
+        }
+        await held.waitUntilFinished();
+        await admin.expectNoChanges();
+        await admin.expectSavedPlans(["registered"]);
+      });
+
+      test("TC-ADMIN-29 | should stop after an unconfirmed save and retry only unresolved plans", async () => {
+        await admin.mockSaveResponses([{}, { status: "network" }]);
+        await common.openPage(`${Env.test}${entry.path}`);
+        await common.expectVisible(admin.content);
+        for (const plan of ["anonymous", "registered", "premium"] as const) {
+          await common.fill(
+            admin.getPolicyControl("Maximum destinations", plan),
+            "2",
+          );
+        }
+        await admin.saveWithKeyboard();
+        await admin.expectSaveFeedback(
+          "Saved: Anonymous. Needs attention: Registered: Save could not be confirmed. Reload to check or retry. Premium: Not attempted.",
+          "error",
+        );
+        await admin.expectSavedPlans(["anonymous", "registered"]);
+        for (const plan of ["anonymous", "registered", "premium"] as const) {
+          await common.expectValue(
+            admin.getPolicyControl("Maximum destinations", plan),
+            "2",
+          );
+        }
+        await admin.mockSaveResponse();
+        await common.click(admin.saveButton);
+        await admin.expectSaveComplete();
+        await admin.expectSavedPlans([
+          "anonymous",
+          "registered",
+          "registered",
+          "premium",
+        ]);
+      });
+
+      for (const width of [320, 1280]) {
+        test.describe(`Stable feedback ${width}`, () => {
+          test.use({ viewport: { width, height: 900 } });
+          test("TC-ADMIN-30 | should keep header geometry and scroll positions stable across every feedback state", async () => {
+            await common.openPage(`${Env.test}${entry.path}`);
+            await admin.expectStableFeedbackStates();
+          });
+          test("TC-ADMIN-31 | should show Saved after success and restore Save on edit without moving the layout", async () => {
+            await common.openPage(`${Env.test}${entry.path}`);
+            await admin.expectSavedLabelWithoutLayoutShift();
+          });
         });
       }
     });

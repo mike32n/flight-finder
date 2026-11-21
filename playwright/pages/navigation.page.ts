@@ -12,10 +12,12 @@ export default class NavigationPage {
   readonly resultsScrollbar: Locator;
   readonly resultsScrollbarThumb: Locator;
   readonly resultsFooter: Locator;
-  readonly policiesHeading: Locator;
+  readonly saveRow: Locator;
   readonly themeButton: Locator;
   readonly redundantBackControl: Locator;
   private documentLoadCount = 0;
+  private adminHistoryRevocationRequested = false;
+  private adminHistoryRevocationFulfilled = false;
 
   constructor(page: Page) {
     this.adminLink = page.locator("#admin-link");
@@ -29,7 +31,7 @@ export default class NavigationPage {
     this.resultsScrollbar = page.locator("#results-scrollbar");
     this.resultsScrollbarThumb = page.locator("#results-scrollbar-thumb");
     this.resultsFooter = page.locator("#results-footer");
-    this.policiesHeading = page.locator("#policies-heading");
+    this.saveRow = page.locator("#policy-form");
     this.themeButton = page.locator("#theme-button");
     this.redundantBackControl = page.locator("#admin-back-link");
 
@@ -48,7 +50,7 @@ export default class NavigationPage {
     );
     await expect(this.adminLink).toHaveAttribute("href", "#search");
     await expect(this.adminIcon).toHaveText("←");
-    await expect(this.policiesHeading).toHaveText("Plan policies");
+    await expect(this.saveRow.locator("#save-policies")).toBeVisible();
     await expect(this.themeButton).toBeVisible();
     await expect(this.redundantBackControl).toHaveCount(0);
   }
@@ -183,7 +185,7 @@ export default class NavigationPage {
 
     await this.openAdminView();
     const adminBox = await this.adminLink.boundingBox();
-    const policiesBox = await this.policiesHeading.boundingBox();
+    const policiesBox = await this.saveRow.boundingBox();
 
     if (!adminBox || !policiesBox) {
       throw new Error("Administration view layout is not measurable");
@@ -370,7 +372,7 @@ export default class NavigationPage {
     const adminLayout = await adminContent.evaluate((content) => {
       const root = document.documentElement;
       const header = document.getElementById("app-header");
-      const heading = document.getElementById("policies-heading");
+      const heading = document.getElementById("policy-form");
       const table = document.getElementById("plan-policies-table");
 
       if (!header || !heading || !table) {
@@ -1127,7 +1129,7 @@ export default class NavigationPage {
     const adminLayout = await adminContent.evaluate((content) => {
       const root = document.documentElement;
       const header = document.getElementById("app-header");
-      const heading = document.getElementById("policies-heading");
+      const heading = document.getElementById("policy-form");
       const table = document.getElementById("plan-policies-table");
 
       if (!header || !heading || !table) {
@@ -1376,13 +1378,52 @@ export default class NavigationPage {
   }
 
   async mockAdminRevokedForCurrentUser(): Promise<void> {
+    this.adminHistoryRevocationRequested = false;
+    this.adminHistoryRevocationFulfilled = false;
+
     await this.adminLink.page().route("**/api/auth/me", async (route) => {
+      const isHistoryRevalidation =
+        route.request().method() === "GET" &&
+        new URL(route.request().frame().url()).hash === "#admin";
+      if (isHistoryRevalidation) {
+        this.adminHistoryRevocationRequested = true;
+      }
+
       const response = await route.fetch();
       const body = await response.json();
+
+      if (isHistoryRevalidation) {
+        expect(response.ok()).toBe(true);
+        expect(body).toMatchObject({
+          success: true,
+          user: { isAdmin: true },
+        });
+      }
 
       body.user.isAdmin = false;
 
       await route.fulfill({ response, json: body });
+
+      if (isHistoryRevalidation) {
+        this.adminHistoryRevocationFulfilled = true;
+      }
     });
+  }
+
+  async expectAdminHistoryRevocationCompleted(): Promise<void> {
+    await expect
+      .poll(() => this.adminHistoryRevocationRequested, {
+        message: "Browser Back must request Administration authorization",
+      })
+      .toBe(true);
+    await expect
+      .poll(() => this.adminHistoryRevocationFulfilled, {
+        message: "The authorization recheck must receive the revoked response",
+      })
+      .toBe(true);
+  }
+
+  async drainRouteHandlers(): Promise<void> {
+    await this.adminLink.page().unrouteAll({ behavior: "wait" });
   }
 }

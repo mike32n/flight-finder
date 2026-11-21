@@ -2,17 +2,38 @@
   max-width: 800px;
 }
 
-.admin-description {
-  color: var(--muted);
-}
-
-.admin-view #policies-heading {
+.admin-save-row {
   display: flex;
   align-items: center;
   justify-content: center;
-  height: 56px;
-  margin: 0 0 20px;
+  min-height: var(--auth-control-height);
+  margin: 0 0 8px;
   text-align: center;
+}
+
+#save-policies {
+  position: relative;
+  width: auto;
+  height: var(--auth-control-height);
+  padding: 0 10px;
+  font-family: inherit;
+  font-size: 0.9rem;
+  line-height: 1;
+}
+
+#save-policies::before {
+  content: "Save";
+  visibility: hidden;
+}
+
+.admin-save-label {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  white-space: nowrap;
+  pointer-events: none;
 }
 
 #admin-status {
@@ -72,23 +93,16 @@
   width: 120px;
 }
 
-.admin-table tfoot th,
-.admin-table tfoot td {
-  border-bottom: none;
-}
-
-.policy-save-status {
-  display: block;
-  min-height: 1.3em;
-  margin-top: 8px;
+#policy-save-status {
+  margin: 0;
+  height: 3em;
+  overflow-y: auto;
+  overflow-wrap: anywhere;
   font-size: 12px;
+  line-height: 1.5;
   color: var(--muted);
 }
 
-.policy-save-status[data-state="success"] {
-  color: var(--success);
-}
-
-.policy-save-status[data-state="error"] {
+#policy-save-status[data-state="error"] {
   color: var(--error);
 }

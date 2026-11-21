@@ -220,13 +220,20 @@ test.describe("Admin navigation", () => {
 
     await navigation.openAdminView();
     await navigation.returnToSearchView();
-    await navigation.mockAdminRevokedForCurrentUser();
+    await common.expectVisible(navigation.adminLink);
+    await common.expectVisible(flightFinder.logoutButton);
 
-    await common.goBack();
+    try {
+      await navigation.mockAdminRevokedForCurrentUser();
+      await common.goBack();
+      await navigation.expectAdminHistoryRevocationCompleted();
 
-    await navigation.expectSearchViewActive();
-    await common.expectURL(/#search$/);
-    await common.expectHidden(admin.content);
+      await navigation.expectSearchViewActive();
+      await common.expectURL(/#search$/);
+      await common.expectHidden(admin.content);
+    } finally {
+      await navigation.drainRouteHandlers();
+    }
   });
 
   test("TC-NAV-09 | should preserve unsaved Admin edits without reloading policies", async () => {
@@ -471,5 +478,170 @@ test.describe("Admin navigation", () => {
         await flightFinder.tapOutsideAccountDisclosure();
       }
     });
+  });
+
+  for (const partial of [false, true]) {
+    test(`TC-NAV-18-${partial ? "partial" : "complete"} | should preserve saved baselines and remaining edits when returning to Admin`, async () => {
+      await loginAsAdmin();
+      await mockAdminPolicies();
+      await admin.mockSaveResponses([{}, { status: partial ? 500 : 200 }]);
+      await navigation.openAdminView();
+      for (const plan of ["anonymous", "registered"] as const) {
+        await common.fill(admin.getPolicyControl("Maximum destinations", plan), "2");
+      }
+      await common.click(admin.saveButton);
+      const message = "Saved: Anonymous. Needs attention: Registered: Changes could not be saved. Please try again.";
+      if (partial) await admin.expectSaveFeedback(message, "error");
+      else await admin.expectSaveComplete();
+
+      await navigation.returnToSearchView();
+      await navigation.openAdminView();
+      for (const plan of ["anonymous", "registered"] as const) {
+        await common.expectValue(admin.getPolicyControl("Maximum destinations", plan), "2");
+      }
+      if (partial) await admin.expectSaveFeedback(message, "error");
+      else await admin.expectSaveComplete();
+      await admin.expectRequestCount(1);
+      if (partial) {
+        await admin.mockSaveResponse();
+        await common.click(admin.saveButton);
+        await admin.expectSaveComplete();
+        await admin.expectSavedPlans(["anonymous", "registered", "registered"]);
+      } else {
+        await admin.expectSavedPlans(["anonymous", "registered"]);
+      }
+      await admin.expectNoChanges();
+    });
+  }
+
+  test("TC-NAV-19 | should preserve a pending save across embedded navigation without duplicate requests", async () => {
+    await loginAsAdmin();
+    await mockAdminPolicies();
+    await admin.mockSaveResponse();
+    await navigation.openAdminView();
+    const held = await admin.holdNextSave();
+    try {
+      for (const plan of ["registered", "premium"] as const) {
+        await common.fill(admin.getPolicyControl("Maximum destinations", plan), "2");
+      }
+      await common.click(admin.saveButton);
+      await held.waitUntilRequested();
+      await navigation.returnToSearchView();
+      await navigation.openAdminView();
+      await admin.expectSaving("Registered");
+      await admin.expectSavedPlans(["registered"]);
+      await admin.expectRequestCount(1);
+    } finally {
+      held.release();
+    }
+    await held.waitUntilFinished();
+    await admin.expectSaveComplete();
+    await admin.expectSavedPlans(["registered", "premium"]);
+    await navigation.returnToSearchView();
+    await navigation.openAdminView();
+    await admin.expectNoChanges();
+    await admin.expectRequestCount(1);
+  });
+
+  test("TC-NAV-20 | should discard a pending save response when revalidation revokes Admin access", async () => {
+    await loginAsAdmin();
+    await mockAdminPolicies();
+    await admin.mockSaveResponse();
+    await navigation.openAdminView();
+    const held = await admin.holdNextSave();
+    try {
+      for (const plan of ["registered", "premium"] as const) {
+        await common.fill(admin.getPolicyControl("Maximum destinations", plan), "2");
+      }
+      await common.click(admin.saveButton);
+      await held.waitUntilRequested();
+      await navigation.mockAdminRevokedForCurrentUser();
+      await navigation.returnToSearchView();
+      await common.goBack();
+      await navigation.expectSearchViewActive();
+      await common.expectHidden(navigation.adminLink);
+    } finally {
+      held.release();
+    }
+    await held.waitUntilFinished();
+    await common.expectHidden(admin.content);
+    await common.expectHidden(admin.actions);
+    await admin.expectSavedPlans(["registered"]);
+    await auth.expectAuthTokenPresent();
+  });
+
+  test("TC-NAV-21 | should ignore pending responses and stop the save queue after logout", async () => {
+    await loginAsAdmin();
+    await mockAdminPolicies();
+    await admin.mockSaveResponse();
+    await navigation.openAdminView();
+    const held = await admin.holdNextSave({ status: 401 });
+    try {
+      for (const plan of ["registered", "premium"] as const) {
+        await common.fill(admin.getPolicyControl("Maximum destinations", plan), "2");
+      }
+      await common.click(admin.saveButton);
+      await held.waitUntilRequested();
+      await common.click(flightFinder.logoutButton);
+      await common.expectVisible(auth.loginButton);
+      await navigation.expectSearchViewActive();
+      await auth.expectAuthTokenRemoved();
+    } finally {
+      held.release();
+    }
+    await held.waitUntilFinished();
+    await common.expectHidden(admin.content);
+    await common.expectHidden(admin.actions);
+    await admin.expectSavedPlans(["registered"]);
+    await admin.expectFeedbackCleared();
+    await flightFinder.expectSearchAccessStatusHidden();
+  });
+
+  test("TC-NAV-22 | should invalidate pending work even when Admin rights are restored before its response", async () => {
+    await loginAsAdmin();
+    await mockAdminPolicies();
+    await admin.mockSaveResponse();
+    await navigation.openAdminView();
+    const held = await admin.holdNextSave();
+    try {
+      for (const plan of ["registered", "premium"] as const) {
+        await common.fill(
+          admin.getPolicyControl("Maximum destinations", plan),
+          "2",
+        );
+      }
+      await common.click(admin.saveButton);
+      await held.waitUntilRequested();
+      await navigation.mockAdminRevokedForCurrentUser();
+      await navigation.returnToSearchView();
+      await common.expectHidden(navigation.adminLink);
+      await common.expectVisible(flightFinder.logoutButton);
+
+      await auth.clearCurrentUserMock();
+      await admin.mockPoliciesResponse(200, {
+        success: true,
+        policies: {
+          ...planDefaults,
+          registered: { ...planDefaults.registered, maxDestinations: 4 },
+        },
+      });
+      await common.goBack();
+      await common.expectVisible(admin.content);
+      await admin.expectRequestCount(2);
+      await common.expectValue(
+        admin.getPolicyControl("Maximum destinations", "registered"),
+        "4",
+      );
+      await admin.expectNoChanges();
+    } finally {
+      held.release();
+    }
+    await held.waitUntilFinished();
+    await common.expectValue(
+      admin.getPolicyControl("Maximum destinations", "registered"),
+      "4",
+    );
+    await admin.expectNoChanges();
+    await admin.expectSavedPlans(["registered"]);
   });
 });

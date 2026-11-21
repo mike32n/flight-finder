@@ -24,22 +24,22 @@
         <span aria-hidden="true">←</span>
       </a>
 
-      <header>
+      <header id="admin-policy-header">
         <h1>⚙️ Administration</h1>
+
+        <p id="admin-status" role="status">Loading plan policies...</p>
+
+        <div id="admin-actions" hidden>
+          <form id="policy-form" class="admin-save-row" novalidate>
+            <button id="save-policies" type="submit" disabled>
+              <span class="admin-save-label">Save</span>
+            </button>
+          </form>
+          <p id="policy-save-status" role="status" aria-atomic="true"></p>
+        </div>
       </header>
 
-      <p id="admin-status" role="status">Loading plan policies...</p>
-
-      <section id="admin-content" aria-labelledby="policies-heading" hidden>
-        <h2 id="policies-heading">Plan policies</h2>
-        <p class="admin-description">
-          Update the settings for each plan, then save that plan.
-        </p>
-
-        <form id="policy-form-anonymous"></form>
-        <form id="policy-form-registered"></form>
-        <form id="policy-form-premium"></form>
-
+      <section id="admin-content" aria-label="Plan settings" hidden>
         <div class="admin-table-wrapper">
           <table id="plan-policies-table" class="admin-table">
             <thead>
@@ -51,59 +51,6 @@
               </tr>
             </thead>
             <tbody id="plan-policies-body"></tbody>
-            <tfoot>
-              <tr>
-                <th scope="row">Save changes</th>
-
-                <td>
-                  <button
-                    type="submit"
-                    form="policy-form-anonymous"
-                    aria-label="Save Anonymous"
-                    disabled
-                  >
-                    Save
-                  </button>
-                  <span
-                    id="anonymous-save-status"
-                    class="policy-save-status"
-                    role="status"
-                  ></span>
-                </td>
-
-                <td>
-                  <button
-                    type="submit"
-                    form="policy-form-registered"
-                    aria-label="Save Registered"
-                    disabled
-                  >
-                    Save
-                  </button>
-                  <span
-                    id="registered-save-status"
-                    class="policy-save-status"
-                    role="status"
-                  ></span>
-                </td>
-
-                <td>
-                  <button
-                    type="submit"
-                    form="policy-form-premium"
-                    aria-label="Save Premium"
-                    disabled
-                  >
-                    Save
-                  </button>
-                  <span
-                    id="premium-save-status"
-                    class="policy-save-status"
-                    role="status"
-                  ></span>
-                </td>
-              </tr>
-            </tfoot>
           </table>
         </div>
       </section>

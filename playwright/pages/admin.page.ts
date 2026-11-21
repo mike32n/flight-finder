@@ -1,7 +1,18 @@
-import { Locator, Page, expect } from "@playwright/test";
+import { Locator, Page, Route, expect, test } from "@playwright/test";
 import Env from "../utils/env";
 
 type PlanName = "anonymous" | "registered" | "premium";
+
+type SaveRequest = {
+  plan: string | undefined;
+  policy: unknown;
+  authorization: string | undefined;
+};
+
+type SaveResponse = {
+  status?: number | "network";
+  body?: unknown;
+};
 
 const planColumns: Record<PlanName, number> = {
   anonymous: 0,
@@ -17,19 +28,14 @@ export default class AdminPage {
   readonly table: Locator;
   readonly columnHeaders: Locator;
   readonly policyRows: Locator;
-  readonly saveButtons: Locator;
-  readonly saveStatuses: Locator;
+  readonly saveButton: Locator;
+  readonly saveStatus: Locator;
+  readonly actions: Locator;
 
   private requestCount = 0;
   private saveRequestCount = 0;
   private authorizationHeader: string | undefined;
-  private lastSaveRequest:
-    | {
-        plan: string | undefined;
-        policy: unknown;
-        authorization: string | undefined;
-      }
-    | undefined;
+  private saveRequests: SaveRequest[] = [];
 
   constructor(page: Page) {
     this.page = page;
@@ -41,8 +47,9 @@ export default class AdminPage {
     this.table = page.locator("#plan-policies-table");
     this.columnHeaders = this.table.locator("thead th");
     this.policyRows = this.table.locator("tbody tr");
-    this.saveButtons = this.table.locator('tfoot button[type="submit"]');
-    this.saveStatuses = this.table.locator(".policy-save-status");
+    this.saveButton = page.locator("#save-policies");
+    this.saveStatus = page.locator("#policy-save-status");
+    this.actions = page.locator("#admin-actions");
   }
 
   async setAuthToken(token = "admin-ui-test-token"): Promise<void> {
@@ -151,26 +158,89 @@ export default class AdminPage {
   }
 
   async mockSaveResponse(status = 200, body?: unknown): Promise<void> {
-    await this.page.route("**/api/admin/plan-policies/*", async (route) => {
-      const plan = new URL(route.request().url()).pathname.split("/").pop();
+    await this.mockSaveResponses([{ status, body }]);
+  }
 
-      const policy = route.request().postDataJSON();
+  private recordSaveRequest(route: Route): SaveRequest {
+    const request = {
+      plan: new URL(route.request().url()).pathname.split("/").pop(),
+      policy: route.request().postDataJSON(),
+      authorization: route.request().headers().authorization,
+    };
+    this.saveRequestCount++;
+    this.saveRequests.push(request);
+    return request;
+  }
 
-      this.saveRequestCount++;
-      this.lastSaveRequest = {
-        plan,
-        policy,
-        authorization: route.request().headers().authorization,
-      };
-
-      await route.fulfill({
-        status,
-        contentType: "application/json",
-        body: JSON.stringify(
-          body === undefined ? { success: true, plan, policy } : body,
-        ),
-      });
+  private async fulfillSave(
+    route: Route,
+    request: SaveRequest,
+    response: SaveResponse,
+  ): Promise<void> {
+    if (response.status === "network") {
+      await route.abort("failed");
+      return;
+    }
+    await route.fulfill({
+      status: response.status ?? 200,
+      contentType: "application/json",
+      body: JSON.stringify(
+        response.body === undefined
+          ? { success: true, plan: request.plan, policy: request.policy }
+          : response.body,
+      ),
     });
+  }
+
+  async mockSaveResponses(responses: SaveResponse[]): Promise<void> {
+    let index = 0;
+    await this.page.route("**/api/admin/plan-policies/*", async (route) => {
+      const request = this.recordSaveRequest(route);
+      await this.fulfillSave(
+        route,
+        request,
+        responses[Math.min(index++, responses.length - 1)],
+      );
+    });
+  }
+
+  async holdNextSave(response: SaveResponse = {}): Promise<{
+    waitUntilRequested: () => Promise<void>;
+    release: () => void;
+    waitUntilFinished: () => Promise<void>;
+  }> {
+    let requested = false;
+    let finished = false;
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    await this.page.route("**/api/admin/plan-policies/*", async (route) => {
+      if (requested) {
+        await route.fallback();
+        return;
+      }
+      const request = this.recordSaveRequest(route);
+      requested = true;
+      await gate;
+      await this.fulfillSave(route, request, response);
+      finished = true;
+    });
+    return {
+      waitUntilRequested: async () => {
+        await expect.poll(() => requested).toBe(true);
+      },
+      release,
+      waitUntilFinished: async () => {
+        await expect.poll(() => finished).toBe(true);
+        await this.page.evaluate(
+          () =>
+            new Promise<void>((resolve) =>
+              requestAnimationFrame(() => requestAnimationFrame(() => resolve())),
+            ),
+        );
+      },
+    };
   }
 
   getPolicyCell(setting: string, plan: PlanName): Locator {
@@ -191,12 +261,14 @@ export default class AdminPage {
     return this.getPolicyCell(setting, plan).locator("input, select");
   }
 
-  getSaveButton(plan: PlanName): Locator {
-    return this.saveButtons.nth(planColumns[plan]);
+  async selectWeekday(plan: PlanName, value: string): Promise<void> {
+    await this.getPolicyControl("Fixed weekday (when locked)", plan).selectOption(
+      value,
+    );
   }
 
-  getSaveStatus(plan: PlanName): Locator {
-    return this.saveStatuses.nth(planColumns[plan]);
+  async saveWithKeyboard(): Promise<void> {
+    await this.saveButton.press("Enter");
   }
 
   async expectRequestCount(count: number): Promise<void> {
@@ -212,7 +284,7 @@ export default class AdminPage {
     policy: unknown,
     token = "admin-ui-test-token",
   ): Promise<void> {
-    expect(this.lastSaveRequest).toEqual({
+    expect(this.saveRequests[this.saveRequests.length - 1]).toEqual({
       plan,
       policy,
       authorization: `Bearer ${token}`,
@@ -221,6 +293,479 @@ export default class AdminPage {
 
   async expectSaveRequestCount(count: number): Promise<void> {
     await expect.poll(() => this.saveRequestCount).toBe(count);
+  }
+
+  async expectSavedPlans(plans: PlanName[]): Promise<void> {
+    await expect
+      .poll(() => this.saveRequests.map((request) => request.plan))
+      .toEqual(plans);
+  }
+
+  async expectNoChanges(): Promise<void> {
+    await expect(this.saveButton).toBeDisabled();
+    await this.page.locator("#policy-form").evaluate((form) => {
+      if (!(form instanceof HTMLFormElement)) throw new Error("Missing form");
+      form.requestSubmit();
+    });
+    await expect(this.saveButton).toBeDisabled();
+  }
+
+  async expectSaveFeedback(
+    message: string,
+    state: "error",
+  ): Promise<void> {
+    await expect(this.saveStatus).toHaveText(message);
+    await expect(this.saveStatus).toHaveAttribute("data-state", state);
+    await expect(this.saveStatus).toBeVisible();
+    await expect(this.saveButton).toHaveText("Save");
+    await expect(this.saveButton).toBeEnabled();
+  }
+
+  async expectSaveComplete(): Promise<void> {
+    await expect(this.content.locator("input, select").first()).toBeEnabled();
+    await expect(this.saveButton).toBeDisabled();
+    await expect(this.saveButton).toHaveText("Saved");
+    await expect(this.saveButton).toHaveAccessibleName("Saved");
+    await this.expectFeedbackCleared();
+    await expect(
+      this.page.locator(
+        '#admin-policy-header [role="status"]:visible, #admin-policy-header [role="alert"]:visible',
+      ),
+    ).toHaveText([""]);
+  }
+
+  async expectFeedbackCleared(): Promise<void> {
+    await expect(this.saveStatus).toHaveText("");
+    await expect(this.saveStatus).not.toHaveAttribute("data-state", /.+/);
+  }
+
+  async expectSavedLabelWithoutLayoutShift(): Promise<void> {
+    await expect(this.content).toBeVisible();
+    await expect(this.saveButton).toHaveText("Save");
+    await expect(this.saveButton).toBeDisabled();
+    const measure = () => this.saveButton.evaluate((button) => {
+      const header = document.getElementById("admin-policy-header");
+      const content = document.getElementById("admin-content");
+      const grid = document.querySelector(".admin-table-wrapper");
+      const label = button.querySelector(".admin-save-label");
+      if (!header || !content || !grid || !label) {
+        throw new Error("Missing Admin layout");
+      }
+      const bounds = button.getBoundingClientRect();
+      const text = document.createRange();
+      text.selectNodeContents(label);
+      const textBounds = text.getBoundingClientRect();
+      return {
+        buttonWidth: bounds.width,
+        buttonHeight: bounds.height,
+        buttonLeft: bounds.left,
+        buttonTop: bounds.top,
+        headerHeight: header.getBoundingClientRect().height,
+        gridTop: grid.getBoundingClientRect().top,
+        pageScroll: document.scrollingElement!.scrollTop,
+        contentScroll: content.scrollTop,
+        labelFits: textBounds.left >= bounds.left && textBounds.right <= bounds.right,
+      };
+    });
+    for (const plan of ["registered", "premium"] as const) {
+      const control = this.getPolicyControl("Maximum destinations", plan);
+      await control.fill("2");
+      await expect(this.saveButton).toHaveText("Save");
+      await expect(this.saveButton).toBeEnabled();
+      await this.content.evaluate((content) => {
+        const scroller = getComputedStyle(content).overflowY === "auto"
+          ? content
+          : document.scrollingElement!;
+        scroller.scrollTop = 20;
+      });
+      const before = await measure();
+      expect(before.pageScroll + before.contentScroll).toBeGreaterThan(0);
+      expect(before.labelFits).toBe(true);
+      const held = await this.holdNextSave();
+      try {
+        await this.saveButton.click();
+        await held.waitUntilRequested();
+        await this.expectSaving(plan === "registered" ? "Registered" : "Premium");
+        expect(await measure()).toEqual(before);
+      } finally {
+        held.release();
+      }
+      await held.waitUntilFinished();
+      await this.expectSaveComplete();
+      expect(await measure()).toEqual(before);
+      await control.fill("3");
+      await expect(this.saveButton).toHaveText("Save");
+      await expect(this.saveButton).toHaveAccessibleName("Save");
+      await expect(this.saveButton).toBeEnabled();
+      await this.expectFeedbackCleared();
+      expect(await measure()).toEqual(before);
+      await control.fill("2");
+      await expect(this.saveButton).toHaveText("Save");
+      await this.expectNoChanges();
+      expect(await measure()).toEqual(before);
+    }
+    await this.expectSavedPlans(["registered", "premium"]);
+  }
+
+  async expectStableFeedbackStates(): Promise<void> {
+    const snapshots: {
+      state: string;
+      headerHeight: number;
+      actionsHeight: number;
+      gridTop: number;
+      pageScroll: number;
+      contentScroll: number;
+      feedback: string;
+      feedbackState: string | undefined;
+      feedbackHeight: number;
+      feedbackOverflow: string;
+      inHeader: boolean;
+      liveMessages: string[];
+    }[] = [];
+    const measure = async (state: string) => {
+      const layout = await this.actions.evaluate((actions) => {
+        const grid = document.querySelector(".admin-table-wrapper");
+        const content = document.getElementById("admin-content");
+        const feedback = document.getElementById("policy-save-status");
+        const header = document.getElementById("admin-policy-header") ?? actions;
+        if (!grid || !content || !feedback) throw new Error("Missing Admin layout");
+        const style = getComputedStyle(feedback);
+        return {
+          headerHeight: header.getBoundingClientRect().height,
+          actionsHeight: actions.getBoundingClientRect().height,
+          gridTop: grid.getBoundingClientRect().top,
+          pageScroll: document.scrollingElement!.scrollTop,
+          contentScroll: content.scrollTop,
+          feedback: feedback.textContent ?? "",
+          feedbackState: feedback.dataset.state,
+          feedbackHeight: feedback.getBoundingClientRect().height,
+          feedbackOverflow: style.overflowY,
+          inHeader: header.tagName === "HEADER" && header.contains(feedback),
+          liveMessages: Array.from(
+            header.querySelectorAll<HTMLElement>('[role="status"], [role="alert"]'),
+          )
+            .filter((element) => element.getClientRects().length > 0)
+            .map((element) => element.textContent ?? "")
+            .filter(Boolean),
+        };
+      });
+      snapshots.push({ state, ...layout });
+    };
+    const transitions: {
+      label: string;
+      samples: {
+        headerHeight: number;
+        gridTop: number;
+        pageScroll: number;
+        contentScroll: number;
+        feedback: string;
+        feedbackState: string | undefined;
+      }[];
+    }[] = [];
+    const observe = async (label: string, action: () => Promise<void>) => {
+      const monitor = await this.page.evaluateHandle(() => {
+        const header =
+          document.getElementById("admin-policy-header") ??
+          document.getElementById("admin-actions");
+        const grid = document.querySelector(".admin-table-wrapper");
+        const content = document.getElementById("admin-content");
+        const feedback = document.getElementById("policy-save-status");
+        if (!header || !grid || !content || !feedback) {
+          throw new Error("Missing Admin layout");
+        }
+        const samples: {
+          headerHeight: number;
+          gridTop: number;
+          pageScroll: number;
+          contentScroll: number;
+          feedback: string;
+          feedbackState: string | undefined;
+        }[] = [];
+        const sample = () => {
+          samples.push({
+            headerHeight: header.getBoundingClientRect().height,
+            gridTop: grid.getBoundingClientRect().top,
+            pageScroll: document.scrollingElement!.scrollTop,
+            contentScroll: content.scrollTop,
+            feedback: feedback.textContent ?? "",
+            feedbackState: feedback.dataset.state,
+          });
+        };
+        let frame: number;
+        const tick = () => {
+          sample();
+          frame = requestAnimationFrame(tick);
+        };
+        tick();
+        const observer = new MutationObserver(sample);
+        observer.observe(header, { subtree: true, childList: true, attributes: true });
+        return {
+          stop: () => {
+            cancelAnimationFrame(frame);
+            observer.disconnect();
+            sample();
+            return samples;
+          },
+        };
+      });
+      try {
+        await action();
+        await this.page.evaluate(
+          () => new Promise<void>((resolve) =>
+            requestAnimationFrame(() => requestAnimationFrame(() => resolve())),
+          ),
+        );
+      } finally {
+        transitions.push({
+          label,
+          samples: await monitor.evaluate((value) => value.stop()),
+        });
+        await monitor.dispose();
+      }
+      await measure(label);
+    };
+    const save = async (label: string, response: SaveResponse = {}, failed = false) => {
+      const held = await this.holdNextSave(response);
+      await observe(label, async () => {
+        try {
+          await this.saveButton.click();
+          await held.waitUntilRequested();
+          await this.expectSaving(label.split(" ")[0]);
+        } finally {
+          held.release();
+        }
+        await held.waitUntilFinished();
+        await expect(this.getPolicyControl("Maximum destinations", "registered")).toBeEnabled();
+        if (failed) {
+          await expect(this.saveStatus).toHaveAttribute("data-state", "error");
+          await expect(this.saveButton).toBeEnabled();
+        }
+        else await expect(this.saveButton).toBeDisabled();
+      });
+    };
+
+    await expect(this.content).toBeVisible();
+    const initialScroll = await this.content.evaluate((content) => {
+      const scroller = getComputedStyle(content).overflowY === "auto"
+        ? content
+        : document.scrollingElement!;
+      scroller.scrollTop = 20;
+      return scroller.scrollTop;
+    });
+    expect(initialScroll).toBeGreaterThan(0);
+    await measure("empty");
+    for (const plan of ["registered", "premium"] as const) {
+      await this.getPolicyControl("Maximum destinations", plan).fill("2");
+      await save(`${plan === "registered" ? "Registered" : "Premium"} success`);
+    }
+    const registered = this.getPolicyControl("Maximum destinations", "registered");
+    await registered.fill("0");
+    await observe("validation", async () => {
+      await this.saveButton.click();
+      await this.expectSaveFeedback(
+        "Check the highlighted settings. No changes were saved.",
+        "error",
+      );
+      await expect(registered).toBeFocused();
+      await this.expectSaveRequestCount(2);
+    });
+    await observe("cleared validation", async () => {
+      await registered.fill("3");
+      await this.expectFeedbackCleared();
+    });
+    await save("Registered failure", { status: 500 }, true);
+    await this.expectSaveFeedback(
+      "Needs attention: Registered: Changes could not be saved. Please try again.",
+      "error",
+    );
+    await this.getPolicyControl("Maximum destinations", "premium").fill("3");
+    await this.mockSaveResponse(500);
+    await save("Registered partial success", {}, true);
+    await this.expectSaveFeedback(
+      "Saved: Registered. Needs attention: Premium: Changes could not be saved. Please try again.",
+      "error",
+    );
+    await observe("cleared partial success", async () => {
+      await this.getPolicyControl("Maximum destinations", "premium").fill("4");
+      await this.expectFeedbackCleared();
+    });
+    await this.mockSaveResponse();
+    await save("Premium retry success");
+    for (const plan of ["anonymous", "registered", "premium"] as const) {
+      await this.getPolicyControl("Maximum destinations", plan).fill("5");
+    }
+    const message = "These settings could not be saved. Check the destination limit and try again.";
+    await this.mockSaveResponse(400, { success: false, message });
+    await save("Anonymous long failure", { status: 400, body: { success: false, message } }, true);
+    await this.expectSaveFeedback(
+      `Needs attention: Anonymous: ${message} Registered: ${message} Premium: ${message}`,
+      "error",
+    );
+    if ((this.page.viewportSize()?.width ?? 0) === 320) {
+      const overflow = await this.saveStatus.evaluate((feedback) => {
+        const before = feedback.scrollTop;
+        feedback.scrollTop = feedback.scrollHeight;
+        return {
+          overflows: feedback.scrollHeight > feedback.clientHeight,
+          moved: feedback.scrollTop > before,
+        };
+      });
+      expect(overflow).toEqual({ overflows: true, moved: true });
+    }
+    await observe("cleared long failure", async () => {
+      await registered.fill("2");
+      await this.expectFeedbackCleared();
+    });
+    await test.info().attach("admin-feedback-layout", {
+      body: JSON.stringify({ snapshots, transitions }, null, 2),
+      contentType: "application/json",
+    });
+
+    const baseline = snapshots[0];
+    for (const snapshot of snapshots) {
+      expect(snapshot.inHeader, snapshot.state).toBe(true);
+      expect(snapshot.headerHeight, snapshot.state).toBe(baseline.headerHeight);
+      expect(snapshot.actionsHeight, snapshot.state).toBe(baseline.actionsHeight);
+      expect(snapshot.gridTop, snapshot.state).toBe(baseline.gridTop);
+      expect(snapshot.feedbackHeight, snapshot.state).toBe(baseline.feedbackHeight);
+      expect(snapshot.feedbackHeight).toBeGreaterThan(0);
+      expect(snapshot.feedbackOverflow).toBe("auto");
+      if (snapshot.state.endsWith("success") && !snapshot.state.includes("partial")) {
+        expect(snapshot.liveMessages, snapshot.state).toEqual([]);
+        expect(snapshot.feedbackState, snapshot.state).toBeUndefined();
+      }
+    }
+    expect(snapshots.find((snapshot) => snapshot.state === "Registered partial success")?.feedback)
+      .toBe("Saved: Registered. Needs attention: Premium: Changes could not be saved. Please try again.");
+    for (const transition of transitions) {
+      const before = transition.samples[0];
+      for (const sample of transition.samples) {
+        expect(sample.headerHeight, transition.label).toBe(before.headerHeight);
+        expect(sample.gridTop, transition.label).toBe(before.gridTop);
+        expect(sample.pageScroll, transition.label).toBe(before.pageScroll);
+        expect(sample.contentScroll, transition.label).toBe(before.contentScroll);
+        if (sample.feedbackState !== "error") {
+          expect(sample.feedback, transition.label).not.toMatch(/Saved:|successfully/i);
+          expect(sample.feedbackState, transition.label).not.toBe("success");
+        }
+      }
+    }
+  }
+
+  async expectValidationFailure(setting: string, plan: PlanName): Promise<void> {
+    await this.expectSaveFeedback(
+      "Check the highlighted settings. No changes were saved.",
+      "error",
+    );
+    await expect(this.getPolicyControl(setting, plan)).toBeFocused();
+    await this.expectSaveRequestCount(0);
+  }
+
+  async expectSaving(plan: string): Promise<void> {
+    await expect(this.saveStatus).toHaveAttribute("data-state", "saving");
+    await expect(this.saveStatus).toContainText(`Saving ${plan}...`);
+    await expect(this.saveStatus).not.toContainText("Saved:");
+    await expect(this.saveButton).toHaveText("Save");
+    await expect(this.saveButton).toBeDisabled();
+    for (const control of await this.content.locator("input, select").all()) {
+      await expect(control).toBeDisabled();
+    }
+  }
+
+  async expectDuplicateActivationBlocked(): Promise<void> {
+    const count = this.saveRequestCount;
+    await this.page.locator("#policy-form").evaluate((form) => {
+      if (!(form instanceof HTMLFormElement)) throw new Error("Missing form");
+      form.requestSubmit();
+      form.requestSubmit();
+    });
+    await this.expectSaveRequestCount(count);
+  }
+
+  async advancePendingSaveClock(): Promise<void> {
+    await this.page.clock.fastForward(60 * 60 * 1000);
+  }
+
+  async installClock(): Promise<void> {
+    await this.page.clock.install();
+  }
+
+  async changeTokenFromAnotherTab(token: string | null): Promise<void> {
+    const tab = await this.page.context().newPage();
+    const setupUrl = new URL("/__playwright__/auth-setup", Env.test).href;
+    try {
+      await tab.route(setupUrl, (route) =>
+        route.fulfill({ contentType: "text/html", body: "<!doctype html>" }),
+      );
+      await tab.goto(setupUrl);
+      await tab.evaluate((value) => {
+        if (value === null) localStorage.removeItem("authToken");
+        else localStorage.setItem("authToken", value);
+      }, token);
+    } finally {
+      await tab.close();
+    }
+  }
+
+  async expectSingleSaveLayout(): Promise<void> {
+    await expect(this.actions).toBeVisible();
+    await expect(this.saveButton).toHaveCount(1);
+    await expect(
+      this.table.locator("tfoot, button, .policy-save-status"),
+    ).toHaveCount(0);
+    await expect(
+      this.page.locator("#policies-heading, .admin-description"),
+    ).toHaveCount(0);
+    const layout = await this.saveButton.evaluate((button) => {
+      const content = document.getElementById("admin-content");
+      const status = document.getElementById("policy-save-status");
+      const row = document.getElementById("policy-form");
+      if (!content || !status || !row) throw new Error("Missing Admin elements");
+      const bounds = button.getBoundingClientRect();
+      const rowBounds = row.getBoundingClientRect();
+      const text = document.createRange();
+      const label = button.querySelector(".admin-save-label");
+      if (!label) throw new Error("Missing Save label");
+      text.selectNodeContents(label);
+      const style = getComputedStyle(button);
+      const logout = document.getElementById("logout-btn");
+      return {
+        height: bounds.height,
+        logoutHeight: logout?.getBoundingClientRect().height,
+        expectedHeight: parseFloat(
+          style.getPropertyValue("--auth-control-height"),
+        ),
+        naturalWidth:
+          text.getBoundingClientRect().width +
+          parseFloat(style.paddingLeft) +
+          parseFloat(style.paddingRight) +
+          parseFloat(style.borderLeftWidth) +
+          parseFloat(style.borderRightWidth),
+        width: bounds.width,
+        center: bounds.left + bounds.width / 2,
+        rowCenter: rowBounds.left + rowBounds.width / 2,
+        verticalCenter: bounds.top + bounds.height / 2,
+        rowVerticalCenter: rowBounds.top + rowBounds.height / 2,
+        controlsInScroller: content.contains(button) || content.contains(status),
+        brokenLabels: Array.from(
+          document.querySelectorAll("[aria-labelledby]"),
+        ).some((element) =>
+          element
+            .getAttribute("aria-labelledby")!
+            .split(/\s+/)
+            .some((id) => !document.getElementById(id)),
+        ),
+      };
+    });
+    expect(layout.height).toBe(layout.expectedHeight);
+    if (layout.logoutHeight !== undefined) {
+      expect(layout.height).toBe(layout.logoutHeight);
+    }
+    expect(Math.abs(layout.width - layout.naturalWidth)).toBeLessThan(1);
+    expect(layout.center).toBeCloseTo(layout.rowCenter, 0);
+    expect(layout.verticalCenter).toBeCloseTo(layout.rowVerticalCenter, 0);
+    expect(layout.controlsInScroller).toBe(false);
+    expect(layout.brokenLabels).toBe(false);
   }
 
   async expectNumericConstraints(
@@ -267,9 +812,9 @@ export default class AdminPage {
     }
 
     const previousCount = this.saveRequestCount;
-    await this.getSaveButton("registered").click();
+    await this.saveButton.click();
     await this.expectSaveRequestCount(previousCount + 1);
-    await expect(this.getSaveStatus("registered")).toHaveText("Saved.");
+    await this.expectSaveComplete();
   }
 
   async expectInvalidNumbersBlocked(): Promise<void> {
@@ -300,7 +845,7 @@ export default class AdminPage {
           };
         });
         expect(validity).toMatchObject({ valid: false, [flag]: true });
-        await this.getSaveButton("registered").click();
+        await this.saveButton.click();
         await expect(control).toBeFocused();
         await expect(control).toHaveValue(value);
         expect(this.saveRequestCount).toBe(previousCount);
@@ -472,10 +1017,8 @@ export default class AdminPage {
   async expectConstraintsUnavailable(): Promise<void> {
     await expect(this.content).toBeHidden();
     await expect(this.content.locator('input[type="number"]')).toHaveCount(0);
-    await expect(this.saveButtons).toHaveCount(3);
-    for (const button of await this.saveButtons.all()) {
-      await expect(button).toBeDisabled();
-    }
+    await expect(this.page.locator("#save-policies")).toHaveCount(1);
+    await expect(this.page.locator("#save-policies")).toBeDisabled();
     expect(this.saveRequestCount).toBe(0);
   }
 }
