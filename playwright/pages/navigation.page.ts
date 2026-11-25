@@ -40,6 +40,82 @@ export default class NavigationPage {
     });
   }
 
+  private async railAppearance(rail: Locator): Promise<Record<string, string>> {
+    return rail.evaluate((element) => {
+      const thumb = element.firstElementChild;
+      if (!thumb) throw new Error("Scroll thumb is missing");
+      const trackStyle = getComputedStyle(element);
+      const thumbStyle = getComputedStyle(thumb);
+      const outline = getComputedStyle(element, "::after");
+      const viewport = element.previousElementSibling;
+      if (!viewport) throw new Error("Scroll viewport is missing");
+      return {
+        width: trackStyle.width,
+        background: trackStyle.backgroundColor,
+        radius: trackStyle.borderRadius,
+        touchAction: trackStyle.touchAction,
+        thumbWidth: thumbStyle.width,
+        thumbLeft: thumbStyle.left,
+        thumbRadius: thumbStyle.borderRadius,
+        thumbBackground: thumbStyle.backgroundColor,
+        outlineWidth: outline.width,
+        outlineRadius: outline.borderRadius,
+        outlineTop: outline.borderTop,
+        outlineRight: outline.borderRight,
+        outlineBottom: outline.borderBottom,
+        outlineLeftWidth: outline.borderLeftWidth,
+        outlineLeftStyle: outline.borderLeftStyle,
+        outlinePointerEvents: outline.pointerEvents,
+        containment: getComputedStyle(viewport).getPropertyValue("overscroll-behavior-y"),
+      };
+    });
+  }
+
+  async captureSearchRailAppearance(): Promise<Record<string, string>> {
+    await expect(this.resultsScrollbar).toHaveAttribute("data-has-results", "true");
+    return this.railAppearance(this.resultsScrollbar);
+  }
+
+  async expectRailMatchesSearch(
+    reference: Record<string, string>,
+    rail: Locator,
+  ): Promise<void> {
+    expect(await this.railAppearance(rail)).toEqual(reference);
+  }
+
+  async expectAdminScrollingAfterRepeatedNavigation(
+    viewport: Locator,
+    rail: Locator,
+  ): Promise<void> {
+    const page = this.adminLink.page();
+    for (const width of [1024, 769, 1280]) {
+      await this.returnToSearchView();
+      await page.setViewportSize({ width, height: 650 });
+      await this.openAdminView();
+      await expect(viewport).toBeVisible();
+      await expect(rail).toHaveAttribute("data-active", "true");
+      await expect.poll(() => rail.evaluate((track) => {
+        const viewport = document.getElementById("admin-matrix");
+        return viewport !== null && track.clientHeight === viewport.clientHeight;
+      })).toBe(true);
+      await viewport.evaluate((element) => { element.scrollTop = 0; });
+      const maximum = await viewport.evaluate(
+        (element) => element.scrollHeight - element.clientHeight,
+      );
+      await rail.hover();
+      await page.mouse.wheel(0, 100);
+      await expect.poll(() => viewport.evaluate((element) => element.scrollTop))
+        .toBe(Math.min(100, maximum));
+      await this.goBackToSearchView();
+      await this.goForwardToAdminView();
+      await expect(rail).toHaveAttribute("data-active", "true");
+      await expect.poll(() => rail.evaluate((track) => {
+        const viewport = document.getElementById("admin-matrix");
+        return viewport !== null && track.clientHeight === viewport.clientHeight;
+      })).toBe(true);
+    }
+  }
+
   async expectAdminViewActive(): Promise<void> {
     await expect(this.adminView).toBeVisible();
     await expect(this.searchView).toBeHidden();

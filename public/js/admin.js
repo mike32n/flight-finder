@@ -18,6 +18,124 @@
   let policySession = null;
   let activeSave = null;
   const embedded = document.getElementById("admin-view") !== null;
+  let adminScrollRegion = null;
+
+  function initializeAdminScrolling() {
+    if (adminScrollRegion) return;
+
+    const shell = document.getElementById("app-shell") ??
+      document.querySelector("main.admin-container");
+    const view = document.getElementById("admin-view") ?? shell;
+    const header = document.getElementById("admin-policy-header");
+    const content = document.getElementById("admin-content");
+    const viewport = document.getElementById("admin-matrix");
+    const table = document.getElementById("plan-policies-table");
+    const rail = document.getElementById("admin-scrollbar");
+    const thumb = document.getElementById("admin-scrollbar-thumb");
+
+    if (!shell || !view || !header || !content || !viewport || !table || !rail || !thumb) {
+      throw new Error("Administration scrolling elements are missing");
+    }
+
+    const update = () => {
+      const desktop = window.matchMedia("(min-width: 769px)").matches;
+      const visible = pageActive && !view.hidden;
+      const hasContent = !content.hidden && table.tBodies[0].rows.length > 0;
+
+      if (desktop && visible) {
+        const shellRect = shell.getBoundingClientRect();
+        const shellStyle = getComputedStyle(shell);
+        const viewportStyle = getComputedStyle(viewport);
+        const headerStyle = getComputedStyle(header);
+        const fixedHeight = hasContent
+          ? viewport.getBoundingClientRect().top - shellRect.top
+          : header.getBoundingClientRect().bottom - shellRect.top +
+            Number.parseFloat(headerStyle.marginBottom);
+        const bottomSpace = Number.parseFloat(shellStyle.paddingBottom) +
+          Number.parseFloat(shellStyle.borderBottomWidth);
+        const tableHeight = hasContent
+          ? table.getBoundingClientRect().height +
+            Number.parseFloat(viewportStyle.paddingTop) +
+            Number.parseFloat(viewportStyle.paddingBottom) +
+            Number.parseFloat(viewportStyle.borderTopWidth) +
+            Number.parseFloat(viewportStyle.borderBottomWidth)
+          : 0;
+        const minimumMatrixHeight = hasContent ? 120 : 0;
+        const availableHeight = window.innerHeight -
+          Number.parseFloat(shellStyle.marginTop) -
+          Number.parseFloat(shellStyle.marginBottom);
+        const matrixHeight = hasContent
+          ? Math.max(
+              minimumMatrixHeight,
+              Math.min(tableHeight, availableHeight - fixedHeight - bottomSpace),
+            )
+          : 0;
+
+        const dimensions = {
+          "--admin-matrix-height": matrixHeight,
+          "--admin-shell-height": fixedHeight + matrixHeight + bottomSpace,
+          "--admin-shell-min-height": fixedHeight + minimumMatrixHeight + bottomSpace,
+        };
+        for (const [property, height] of Object.entries(dimensions)) {
+          const value = `${height}px`;
+          if (shell.style.getPropertyValue(property) !== value) {
+            shell.style.setProperty(property, value);
+          }
+        }
+      } else {
+        for (const property of [
+          "--admin-matrix-height",
+          "--admin-shell-height",
+          "--admin-shell-min-height",
+        ]) {
+          shell.style.removeProperty(property);
+        }
+      }
+
+      rail.dataset.hasContent = String(desktop && visible && hasContent);
+      adminScrollRegion.update({
+        enabled: desktop && visible,
+        hasContent,
+        railHeight: viewport.clientHeight,
+      });
+    };
+
+    adminScrollRegion = createScrollRegion({ viewport, rail, thumb, onScroll: update });
+    const resizeObserver = new ResizeObserver(update);
+    for (const element of [header, content, viewport, table, rail]) {
+      resizeObserver.observe(element);
+    }
+    const appHeader = document.getElementById("app-header");
+    if (appHeader) resizeObserver.observe(appHeader);
+
+    const mutationObserver = new MutationObserver(update);
+    for (const element of [header, content]) {
+      mutationObserver.observe(element, {
+        childList: true,
+        characterData: true,
+        subtree: true,
+        attributes: true,
+        attributeFilter: ["hidden"],
+      });
+    }
+    if (embedded) {
+      mutationObserver.observe(view, { attributes: true, attributeFilter: ["hidden"] });
+    }
+
+    window.addEventListener("resize", update);
+    window.addEventListener("pageshow", update);
+    window.addEventListener("pagehide", (event) => {
+      adminScrollRegion.cancelDrag();
+      if (!event.persisted) {
+        resizeObserver.disconnect();
+        mutationObserver.disconnect();
+        window.removeEventListener("resize", update);
+        window.removeEventListener("pageshow", update);
+        adminScrollRegion.destroy();
+      }
+    });
+    update();
+  }
 
   const weekdays = [
     "Sunday",
@@ -650,6 +768,7 @@
   }
 
   document.addEventListener("DOMContentLoaded", () => {
+    initializeAdminScrolling();
     document.getElementById("policy-form").addEventListener("submit", (event) => {
       event.preventDefault();
       void savePolicies();

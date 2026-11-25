@@ -1,5 +1,6 @@
 import { Locator, Page, Route, expect, test } from "@playwright/test";
 import Env from "../utils/env";
+import CommonPage from "./common.page";
 
 type PlanName = "anonymous" | "registered" | "premium";
 
@@ -25,6 +26,10 @@ export default class AdminPage {
   readonly heading: Locator;
   readonly status: Locator;
   readonly content: Locator;
+  readonly matrixViewport: Locator;
+  readonly scrollbar: Locator;
+  readonly scrollbarThumb: Locator;
+  readonly policyHeader: Locator;
   readonly table: Locator;
   readonly columnHeaders: Locator;
   readonly policyRows: Locator;
@@ -44,6 +49,10 @@ export default class AdminPage {
 
     this.status = page.locator("#admin-status");
     this.content = page.locator("#admin-content");
+    this.matrixViewport = page.locator("#admin-matrix");
+    this.scrollbar = page.locator("#admin-scrollbar");
+    this.scrollbarThumb = page.locator("#admin-scrollbar-thumb");
+    this.policyHeader = page.locator("#admin-policy-header");
     this.table = page.locator("#plan-policies-table");
     this.columnHeaders = this.table.locator("thead th");
     this.policyRows = this.table.locator("tbody tr");
@@ -71,6 +80,406 @@ export default class AdminPage {
     } finally {
       await this.page.unroute(setupUrl);
     }
+  }
+
+  private async protectedLayout() {
+    return this.policyHeader.evaluate((header) => {
+      const button = document.getElementById("save-policies");
+      const feedback = document.getElementById("policy-save-status");
+      if (!button || !feedback) throw new Error("Save header is missing");
+      const bounds = (element: Element) => {
+        const rect = element.getBoundingClientRect();
+        return { x: rect.x, y: rect.y, width: rect.width, height: rect.height };
+      };
+      return {
+        header: bounds(header),
+        button: bounds(button),
+        feedback: bounds(feedback),
+        documentScroll: window.scrollY,
+      };
+    });
+  }
+
+  async expectDesktopMatrixAtSize(width: number, height: number): Promise<void> {
+    await this.page.setViewportSize({ width, height });
+    await expect(this.content).toBeVisible();
+    await expect(this.matrixViewport).toHaveAttribute("role", "region");
+    await expect(this.matrixViewport).toHaveAccessibleName("Plan policy matrix");
+    await expect(this.matrixViewport).toHaveAttribute("tabindex", "0");
+    await expect(this.scrollbar).toHaveAttribute("aria-hidden", "true");
+    await expect(this.scrollbar).toHaveAttribute("data-has-content", "true");
+    await expect.poll(() => this.matrixViewport.evaluate((viewport) => {
+      const table = document.getElementById("plan-policies-table");
+      const shell = document.getElementById("app-shell") ??
+        document.querySelector("main.admin-container");
+      const rail = document.getElementById("admin-scrollbar");
+      if (!table || !shell || !rail) throw new Error("Matrix layout is missing");
+      const shellStyle = getComputedStyle(shell);
+      const style = getComputedStyle(viewport);
+      const naturalHeight = table.getBoundingClientRect().height +
+        parseFloat(style.borderTopWidth) + parseFloat(style.borderBottomWidth);
+      const available = window.innerHeight -
+        parseFloat(shellStyle.marginTop) - parseFloat(shellStyle.marginBottom) -
+        (viewport.getBoundingClientRect().top - shell.getBoundingClientRect().top) -
+        parseFloat(shellStyle.paddingBottom);
+      const expected = Math.max(120, Math.min(naturalHeight, available));
+      return Math.abs(viewport.getBoundingClientRect().height - expected) <= 1 &&
+        rail.clientHeight === viewport.clientHeight &&
+        rail.dataset.active === String(viewport.scrollHeight > viewport.clientHeight + 1);
+    })).toBe(true);
+    await this.expectMatrixGeometry();
+    if (await this.page.evaluate(() => CSS.supports("overscroll-behavior-y", "contain"))) {
+      await expect(this.matrixViewport).toHaveCSS("overscroll-behavior-y", "contain");
+    }
+    const outside = await this.matrixViewport.evaluate((viewport) => {
+      const header = document.getElementById("admin-policy-header");
+      return header !== null && !viewport.contains(header);
+    });
+    expect(outside).toBe(true);
+  }
+
+  async expectMatrixGeometry(): Promise<void> {
+    await expect.poll(() => this.scrollbar.evaluate((rail) => {
+      const viewport = document.getElementById("admin-matrix");
+      const thumb = rail.firstElementChild;
+      if (!viewport || !thumb) throw new Error("Matrix scrollbar is missing");
+      const active = viewport.scrollHeight > viewport.clientHeight + 1;
+      const expectedHeight = active
+        ? rail.clientHeight * viewport.clientHeight / viewport.scrollHeight
+        : 0;
+      const expectedTop = active
+        ? viewport.scrollTop / (viewport.scrollHeight - viewport.clientHeight) *
+          (rail.clientHeight - expectedHeight)
+        : 0;
+      const thumbBounds = thumb.getBoundingClientRect();
+      const trackBounds = rail.getBoundingClientRect();
+      return Math.abs(thumbBounds.height - expectedHeight) < 0.1 &&
+        Math.abs(thumbBounds.top - trackBounds.top - expectedTop) < 0.1;
+    })).toBe(true);
+    const layout = await this.matrixViewport.evaluate((viewport) => {
+      const rail = document.getElementById("admin-scrollbar");
+      if (!rail) throw new Error("Matrix rail is missing");
+      const bounds = viewport.getBoundingClientRect();
+      const track = rail.getBoundingClientRect();
+      return {
+        gap: track.left - bounds.right,
+        topGap: track.top - bounds.top,
+        width: track.width,
+        nativeScrollbar: getComputedStyle(viewport).scrollbarWidth,
+      };
+    });
+    expect(layout.gap).toBeCloseTo(0, 0);
+    expect(layout.topGap).toBeCloseTo(0, 0);
+    expect(layout.width).toBe(12);
+    expect(layout.nativeScrollbar).toBe("none");
+  }
+
+  async expectNativeMatrixWheel(): Promise<void> {
+    await this.expectDesktopMatrixAtSize(1280, 650);
+    await this.matrixViewport.evaluate((viewport) => { viewport.scrollTop = 0; });
+    const before = await this.protectedLayout();
+    for (const [x, y] of [[0, 100], [0, 7], [0, 7], [0, 7], [0, 7], [0, 7], [20, 40]]) {
+      const position = await this.matrixViewport.evaluate((viewport) => viewport.scrollTop);
+      await this.observeWheel(this.matrixViewport);
+      await this.matrixViewport.hover();
+      await this.page.mouse.wheel(x, y);
+      await expect(this.matrixViewport).toHaveAttribute("data-wheel-trusted", "true");
+      await expect(this.matrixViewport).toHaveAttribute("data-wheel-prevented", "false");
+      await expect.poll(() => this.matrixViewport.evaluate((viewport) => viewport.scrollTop))
+        .toBeGreaterThan(position);
+    }
+    expect(await this.protectedLayout()).toEqual(before);
+    await this.expectMatrixGeometry();
+    await this.expectWheelScrolling(true, 1280);
+    await this.expectWheelScrolling(false, 1280);
+  }
+
+  async expectMatrixKeyboardAndTab(): Promise<void> {
+    await this.expectDesktopMatrixAtSize(1280, 650);
+    await this.matrixViewport.evaluate((viewport) => { viewport.scrollTop = 0; });
+    await this.matrixViewport.focus();
+    const before = await this.protectedLayout();
+    const position = () => this.matrixViewport.evaluate((viewport) => viewport.scrollTop);
+    const maximum = await this.matrixViewport.evaluate(
+      (viewport) => viewport.scrollHeight - viewport.clientHeight,
+    );
+    await this.page.keyboard.press("PageDown");
+    await expect.poll(position).toBeGreaterThan(0);
+    await expect(this.matrixViewport).toBeFocused();
+    await this.page.keyboard.press("End");
+    await expect.poll(position).toBe(maximum);
+    await this.page.keyboard.press("PageUp");
+    await expect.poll(position).toBeLessThan(maximum);
+    await this.page.keyboard.press("Home");
+    await expect.poll(position).toBe(0);
+    await this.page.keyboard.press("ArrowDown");
+    await expect.poll(position).toBeGreaterThan(0);
+    await this.page.keyboard.press("Home");
+    await expect.poll(position).toBe(0);
+    await expect(this.matrixViewport).toBeFocused();
+    const controls = this.matrixViewport.locator("input, select");
+    for (let index = 0; index < await controls.count(); index++) {
+      await this.page.keyboard.press("Tab");
+      await expect(controls.nth(index)).toBeFocused();
+    }
+    await expect.poll(position).toBeGreaterThan(0);
+    const lastControl = controls.last();
+    await expect.poll(() => lastControl.evaluate((control) => {
+      const viewport = document.getElementById("admin-matrix");
+      if (!viewport) throw new Error("Matrix viewport is missing");
+      const outer = viewport.getBoundingClientRect();
+      const inner = control.getBoundingClientRect();
+      return inner.top >= outer.top && inner.bottom <= outer.bottom;
+    })).toBe(true);
+    expect(await this.protectedLayout()).toEqual(before);
+    await this.expectMatrixGeometry();
+  }
+
+  async expectMatrixRailInteractions(): Promise<void> {
+    await this.expectDesktopMatrixAtSize(1280, 650);
+    const position = () => this.matrixViewport.evaluate((viewport) => viewport.scrollTop);
+    const reset = async () => {
+      await this.matrixViewport.evaluate((viewport) => { viewport.scrollTop = 0; });
+      await this.expectMatrixGeometry();
+    };
+    await reset();
+    await this.matrixViewport.focus();
+    const before = await this.protectedLayout();
+    const maximum = await this.matrixViewport.evaluate(
+      (viewport) => viewport.scrollHeight - viewport.clientHeight,
+    );
+    await this.scrollbar.hover();
+    await this.page.mouse.wheel(0, 100);
+    await expect.poll(position).toBe(Math.min(100, maximum));
+    await reset();
+    const railBounds = await this.scrollbar.boundingBox();
+    if (!railBounds) throw new Error("Matrix rail is not measurable");
+    await this.scrollbar.click({ position: { x: 6, y: railBounds.height - 2 } });
+    await expect.poll(position).toBe(maximum);
+    await expect(this.matrixViewport).toBeFocused();
+    await this.expectMatrixGeometry();
+    await reset();
+
+    await this.scrollbar.evaluate((rail) => {
+      rail.addEventListener("pointerdown", (event) => {
+        rail.dataset.pointerId = String(event.pointerId);
+      });
+      for (const type of ["gotpointercapture", "lostpointercapture"]) {
+        rail.addEventListener(type, (event) => {
+          rail.dataset[type] = String(event.isTrusted);
+        });
+      }
+    });
+    const startDrag = async () => {
+      const bounds = await this.scrollbarThumb.boundingBox();
+      if (!bounds) throw new Error("Matrix thumb is not measurable");
+      await this.scrollbar.evaluate((rail) => {
+        delete rail.dataset.gotpointercapture;
+        delete rail.dataset.lostpointercapture;
+      });
+      await this.page.mouse.move(bounds.x + bounds.width / 2, bounds.y + 2);
+      await this.page.mouse.down();
+      return bounds;
+    };
+    let thumbBounds = await startDrag();
+    await this.page.mouse.move(thumbBounds.x + 40, thumbBounds.y + 42);
+    await expect(this.scrollbar).toHaveAttribute("data-gotpointercapture", "true");
+    await expect.poll(position).toBeGreaterThan(0);
+    await this.page.mouse.up();
+    await expect(this.scrollbar).toHaveAttribute("data-lostpointercapture", "true");
+    await this.expectMatrixGeometry();
+    await reset();
+
+    thumbBounds = await startDrag();
+    await this.page.mouse.move(thumbBounds.x + 3, thumbBounds.y + 12);
+    await expect(this.scrollbar).toHaveAttribute("data-gotpointercapture", "true");
+    await this.scrollbar.evaluate((rail) => {
+      const pointerId = Number(rail.dataset.pointerId);
+      if (!rail.hasPointerCapture(pointerId)) throw new Error("Pointer was not captured");
+      rail.releasePointerCapture(pointerId);
+    });
+    const cancelledPosition = await position();
+    await this.page.mouse.move(thumbBounds.x + 3, thumbBounds.y + 60);
+    await expect(this.scrollbar).toHaveAttribute("data-lostpointercapture", "true");
+    await this.page.mouse.up();
+    expect(await position()).toBe(cancelledPosition);
+
+    await reset();
+    thumbBounds = await startDrag();
+    await this.page.mouse.move(thumbBounds.x + 3, thumbBounds.y + 12);
+    await expect(this.scrollbar).toHaveAttribute("data-gotpointercapture", "true");
+    await this.scrollbar.dispatchEvent("pointercancel", {
+      pointerId: Number(await this.scrollbar.getAttribute("data-pointer-id")),
+    });
+    const pointerCancelledPosition = await position();
+    await this.page.mouse.move(thumbBounds.x + 3, thumbBounds.y + 60);
+    await this.page.mouse.up();
+    expect(await position()).toBe(pointerCancelledPosition);
+    expect(await this.protectedLayout()).toEqual(before);
+
+    await reset();
+    thumbBounds = await startDrag();
+    await this.page.mouse.move(thumbBounds.x + 3, thumbBounds.y + 12);
+    await expect(this.scrollbar).toHaveAttribute("data-gotpointercapture", "true");
+    await this.page.setViewportSize({ width: 768, height: 650 });
+    await expect(this.scrollbar).toBeHidden();
+    await this.page.mouse.up();
+    await expect.poll(() => this.scrollbar.evaluate((rail) =>
+      rail.hasPointerCapture(Number(rail.dataset.pointerId)),
+    )).toBe(false);
+    await this.expectDesktopMatrixAtSize(1280, 650);
+    await reset();
+    await this.page.mouse.move(railBounds.x + 6, railBounds.y + 60);
+    expect(await position()).toBe(0);
+  }
+
+  async expectMatrixResponsiveAndContentSizing(): Promise<void> {
+    for (const [width, height] of [[1280, 1400], [1024, 900], [1280, 500], [1280, 360], [769, 650]]) {
+      await this.expectDesktopMatrixAtSize(width, height);
+      const before = await this.protectedLayout();
+      await this.matrixViewport.evaluate((viewport) => {
+        viewport.scrollTop = viewport.scrollHeight;
+      });
+      await this.expectMatrixGeometry();
+      expect(await this.protectedLayout()).toEqual(before);
+    }
+    for (const width of [768, 390, 320]) {
+      await this.page.setViewportSize({ width, height: 650 });
+      await expect(this.scrollbar).toBeHidden();
+      await expect.poll(() => this.matrixViewport.evaluate((viewport) =>
+        viewport.scrollHeight - viewport.clientHeight,
+      )).toBeLessThanOrEqual(1);
+      await this.matrixViewport.evaluate((viewport) => {
+        viewport.scrollTop = 100;
+        window.scrollTo(0, 0);
+      });
+      // Start a fresh gesture rather than reuse Firefox's axis-latched wheel target.
+      await this.matrixViewport.click({ position: { x: 10, y: 10 } });
+      await this.matrixViewport.hover();
+      const documentPosition = await this.page.evaluate(() => window.scrollY);
+      const documentMaximum = await this.page.evaluate(() =>
+        document.documentElement.scrollHeight - document.documentElement.clientHeight,
+      );
+      expect(documentMaximum).toBeGreaterThan(0);
+      const delta = documentPosition < documentMaximum / 2 ? 100 : -100;
+      await this.observeWheel(this.matrixViewport);
+      await this.page.mouse.wheel(0, delta);
+      await expect(this.matrixViewport).toHaveAttribute("data-wheel-trusted", "true");
+      await expect.poll(() => this.page.evaluate(() => window.scrollY))
+        .not.toBe(documentPosition);
+      expect(await this.matrixViewport.evaluate((viewport) => viewport.scrollTop)).toBe(0);
+      if (width < 768) {
+        await this.matrixViewport.evaluate((viewport) => { viewport.scrollLeft = 0; });
+        await this.matrixViewport.click({ position: { x: 10, y: 10 } });
+        await this.matrixViewport.hover();
+        await this.observeWheel(this.matrixViewport);
+        await this.page.mouse.wheel(100, 0);
+        await expect(this.matrixViewport).toHaveAttribute("data-wheel-trusted", "true");
+        await expect(this.matrixViewport).toHaveAttribute("data-wheel-prevented", "false");
+        await expect.poll(() => this.matrixViewport.evaluate((viewport) => viewport.scrollLeft))
+          .toBeGreaterThan(0);
+      }
+    }
+    await this.page.evaluate(() => window.scrollTo(0, 0));
+    await this.expectDesktopMatrixAtSize(1280, 1400);
+    const originalHeight = await this.table.evaluate((table) => table.getBoundingClientRect().height);
+    await this.policyRows.first().evaluate((row) => { row.style.height = "300px"; });
+    await expect.poll(() => this.table.evaluate((table) => table.getBoundingClientRect().height))
+      .toBeGreaterThan(originalHeight);
+    await this.expectDesktopMatrixAtSize(1280, 1400);
+    await this.expectDesktopMatrixAtSize(1280, 650);
+    await this.policyRows.first().evaluate((row) => { row.style.removeProperty("height"); });
+    await expect.poll(() => this.table.evaluate((table) => table.getBoundingClientRect().height))
+      .toBe(originalHeight);
+    await this.expectDesktopMatrixAtSize(1280, 1400);
+  }
+
+  async expectMatrixUnavailable(message: string): Promise<void> {
+    await expect(this.status).toHaveText(message);
+    await expect(this.content).toBeHidden();
+    await expect(this.policyRows).toHaveCount(0);
+    await expect(this.scrollbar).toHaveAttribute("data-active", "false");
+    await expect(this.saveButton).toBeDisabled();
+  }
+
+  async expectMatrixNavigationRecovery(): Promise<void> {
+    const common = new CommonPage(this.page);
+    await this.expectDesktopMatrixAtSize(1280, 650);
+    const adminUrl = this.page.url();
+    const control = this.getPolicyControl("Maximum destinations", "registered");
+    const persistedValue = await control.inputValue();
+    await control.fill(persistedValue === "1" ? "2" : "1");
+    await expect(this.saveButton).toBeEnabled();
+    await common.openLocalDocument(
+      "/reset-password.html",
+      "/api/auth/reset-password/reset-password.html",
+    );
+    const [response] = await Promise.all([
+      this.page.waitForResponse((response) =>
+        response.url().endsWith("/api/admin/plan-policies") &&
+        response.request().method() === "GET",
+      ),
+      this.page.goBack({ waitUntil: "load" }),
+    ]);
+    await expect(this.page).toHaveURL(adminUrl);
+    expect(response.status()).toBe(200);
+    expect(await response.finished()).toBeNull();
+    const data: {
+      success: boolean;
+      policies: { registered: { maxDestinations: number } };
+    } = await response.json();
+    expect(data.success).toBe(true);
+    expect(String(data.policies.registered.maxDestinations)).toBe(persistedValue);
+    await expect(control).toHaveValue(String(data.policies.registered.maxDestinations));
+    await expect(this.saveButton).toBeDisabled();
+    await this.expectDesktopMatrixAtSize(1280, 650);
+    await this.expectMatrixRailInteractions();
+  }
+
+  async expectMatrixBFCacheRoundTrip(): Promise<void> {
+    const common = new CommonPage(this.page);
+    await this.expectDesktopMatrixAtSize(1280, 650);
+    await common.observeBFCacheLifecycle();
+    const marker = await this.page.evaluate(() => window.flightFinderBFCacheProbe?.marker);
+    if (!marker) throw new Error("BFCache marker was not installed");
+    await common.openLocalDocument(
+      "/reset-password.html",
+      "/api/auth/reset-password/reset-password.html",
+    );
+    const [response] = await Promise.all([
+      this.page.waitForResponse((response) =>
+        response.url().endsWith("/api/admin/plan-policies") &&
+        response.request().method() === "GET",
+      ),
+      this.page.goBack({ waitUntil: "commit" }),
+    ]);
+    await expect.poll(() => this.page.evaluate((marker) => {
+      const probe = window.flightFinderBFCacheProbe;
+      return {
+        originalDocumentSurvived: probe?.marker === marker,
+        trustedPagehide: probe?.pagehide?.trusted === true,
+        persistedPagehide: probe?.pagehide?.persisted === true,
+        trustedPageshow: probe?.pageshow?.trusted === true,
+        persistedPageshow: probe?.pageshow?.persisted === true,
+      };
+    }, marker), {
+      message: "Admin must restore the original document with trusted, persisted lifecycle events",
+    }).toEqual({
+      originalDocumentSurvived: true,
+      trustedPagehide: true,
+      persistedPagehide: true,
+      trustedPageshow: true,
+      persistedPageshow: true,
+    });
+    expect(response.status()).toBe(200);
+    expect(await response.finished()).toBeNull();
+    await expect.poll(() => this.page.evaluate((url) => {
+      const restoredAt = window.flightFinderBFCacheProbe?.pageshow?.timestamp;
+      return restoredAt !== undefined && performance.getEntriesByName(url, "resource")
+        .some((entry) => entry.startTime >= restoredAt);
+    }, response.url())).toBe(true);
+    await this.expectDesktopMatrixAtSize(1280, 650);
+    await this.expectMatrixRailInteractions();
   }
 
   async seedPrivateSearchData(): Promise<void> {
@@ -345,7 +754,7 @@ export default class AdminPage {
     await expect(this.saveButton).toBeDisabled();
     const measure = () => this.saveButton.evaluate((button) => {
       const header = document.getElementById("admin-policy-header");
-      const content = document.getElementById("admin-content");
+      const content = document.getElementById("admin-matrix");
       const grid = document.querySelector(".admin-table-wrapper");
       const label = button.querySelector(".admin-save-label");
       if (!header || !content || !grid || !label) {
@@ -372,8 +781,8 @@ export default class AdminPage {
       await control.fill("2");
       await expect(this.saveButton).toHaveText("Save");
       await expect(this.saveButton).toBeEnabled();
-      await this.content.evaluate((content) => {
-        const scroller = getComputedStyle(content).overflowY === "auto"
+      await this.matrixViewport.evaluate((content) => {
+        const scroller = window.innerWidth > 768
           ? content
           : document.scrollingElement!;
         scroller.scrollTop = 20;
@@ -425,7 +834,7 @@ export default class AdminPage {
     const measure = async (state: string) => {
       const layout = await this.actions.evaluate((actions) => {
         const grid = document.querySelector(".admin-table-wrapper");
-        const content = document.getElementById("admin-content");
+        const content = document.getElementById("admin-matrix");
         const feedback = document.getElementById("policy-save-status");
         const header = document.getElementById("admin-policy-header") ?? actions;
         if (!grid || !content || !feedback) throw new Error("Missing Admin layout");
@@ -468,7 +877,7 @@ export default class AdminPage {
           document.getElementById("admin-policy-header") ??
           document.getElementById("admin-actions");
         const grid = document.querySelector(".admin-table-wrapper");
-        const content = document.getElementById("admin-content");
+        const content = document.getElementById("admin-matrix");
         const feedback = document.getElementById("policy-save-status");
         if (!header || !grid || !content || !feedback) {
           throw new Error("Missing Admin layout");
@@ -545,8 +954,8 @@ export default class AdminPage {
     };
 
     await expect(this.content).toBeVisible();
-    const initialScroll = await this.content.evaluate((content) => {
-      const scroller = getComputedStyle(content).overflowY === "auto"
+    const initialScroll = await this.matrixViewport.evaluate((content) => {
+      const scroller = window.innerWidth > 768
         ? content
         : document.scrollingElement!;
       scroller.scrollTop = 20;
@@ -876,9 +1285,8 @@ export default class AdminPage {
 
   private wheelScroller(axis: "X" | "Y"): Locator {
     if (axis === "X") return this.table.locator("..");
-    return this.page.url().includes("#admin") &&
-      (this.page.viewportSize()?.width ?? 0) > 768
-      ? this.content
+    return (this.page.viewportSize()?.width ?? 0) > 768
+      ? this.matrixViewport
       : this.page.locator("html");
   }
 
@@ -906,11 +1314,9 @@ export default class AdminPage {
   ): Promise<void> {
     await expect
       .poll(() =>
-        this.content.evaluate((content) => getComputedStyle(content).overflowY),
+        this.matrixViewport.evaluate((content) => getComputedStyle(content).overflowY),
       )
-      .toBe(
-        this.page.url().includes("#admin") && width > 768 ? "auto" : "visible",
-      );
+      .toBe("auto");
 
     const control = this.getPolicyControl(setting, "registered");
     await control.fill("2");

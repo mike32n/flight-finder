@@ -2,6 +2,38 @@
   max-width: 800px;
 }
 
+@media (min-width: 769px) {
+  #app-shell.admin-container,
+  main.admin-container {
+    height: var(--admin-shell-height, auto);
+    min-height: var(--admin-shell-min-height, 0px);
+  }
+
+  .admin-view {
+    min-height: 0;
+  }
+
+  .admin-view #admin-content,
+  #admin-content {
+    flex: 0 0 auto;
+    height: var(--admin-matrix-height, 0px);
+    min-height: 0;
+  }
+
+  #admin-matrix {
+    min-height: 0;
+    min-width: 0;
+  }
+}
+
+@media (max-width: 768px) {
+  #admin-content {
+    display: block;
+    height: auto;
+    overflow: visible;
+  }
+}
+
 .admin-save-row {
   display: flex;
   align-items: center;

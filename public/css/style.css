@@ -1448,7 +1448,7 @@ body.dark #start-date {
   }
 
   #results,
-  .admin-view #admin-content {
+  #admin-matrix {
     overflow-y: auto;
     overscroll-behavior: contain;
   }
@@ -1457,27 +1457,27 @@ body.dark #start-date {
     min-height: 0;
   }
 
-  .admin-view #admin-content {
-    min-height: 120px;
-  }
-
-  #results-scroll-shell {
+  #results-scroll-shell,
+  #admin-content {
     display: grid;
     grid-template-columns: minmax(0, 1fr) 12px;
     grid-template-rows: minmax(0, 1fr);
     overflow: hidden;
   }
 
-  #results {
+  #results,
+  #admin-matrix {
     scrollbar-width: none;
     -ms-overflow-style: none;
   }
 
-  #results::-webkit-scrollbar {
+  #results::-webkit-scrollbar,
+  #admin-matrix::-webkit-scrollbar {
     display: none;
   }
 
-  #results-scrollbar {
+  #results-scrollbar,
+  #admin-scrollbar {
     position: relative;
     align-self: start;
     min-height: 0;
@@ -1488,7 +1488,8 @@ body.dark #start-date {
     visibility: hidden;
   }
 
-  #results-scrollbar::after {
+  #results-scrollbar::after,
+  #admin-scrollbar::after {
     position: absolute;
     top: 0;
     right: 0;
@@ -1504,19 +1505,23 @@ body.dark #start-date {
     visibility: hidden;
   }
 
-  #results-scrollbar[data-has-results="true"] {
+  #results-scrollbar[data-has-results="true"],
+  #admin-scrollbar[data-has-content="true"] {
     visibility: visible;
   }
 
-  #results-scrollbar[data-has-results="true"]::after {
+  #results-scrollbar[data-has-results="true"]::after,
+  #admin-scrollbar[data-has-content="true"]::after {
     visibility: visible;
   }
 
-  #results-scrollbar[data-active="true"] {
+  #results-scrollbar[data-active="true"],
+  #admin-scrollbar[data-active="true"] {
     cursor: pointer;
   }
 
-  #results-scrollbar-thumb {
+  #results-scrollbar-thumb,
+  #admin-scrollbar-thumb {
     position: absolute;
     top: 0;
     left: 3px;
@@ -1526,7 +1531,8 @@ body.dark #start-date {
     visibility: hidden;
   }
 
-  #results-scrollbar[data-active="true"] #results-scrollbar-thumb {
+  #results-scrollbar[data-active="true"] #results-scrollbar-thumb,
+  #admin-scrollbar[data-active="true"] #admin-scrollbar-thumb {
     visibility: visible;
   }
 
@@ -1552,7 +1558,8 @@ body.dark #start-date {
     display: initial;
   }
 
-  #results-scrollbar {
+  #results-scrollbar,
+  #admin-scrollbar {
     display: none;
   }
 

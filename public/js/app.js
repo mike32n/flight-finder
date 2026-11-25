@@ -68,8 +68,6 @@ function initializeResultsScrollbar() {
     throw new Error("Results scrollbar elements are missing");
   }
 
-  let dragOffset = null;
-
   const update = () => {
     const isDesktop = window.matchMedia("(min-width: 769px)").matches;
     const isSearchView = !searchView.hidden;
@@ -141,11 +139,6 @@ function initializeResultsScrollbar() {
       }
     }
 
-    const hasOverflow =
-      isDesktop &&
-      isSearchView &&
-      hasResults &&
-      results.scrollHeight > results.clientHeight + 1;
     const resultsRect = results.getBoundingClientRect();
     const scrollContentHeight = Math.max(
       results.scrollHeight,
@@ -156,85 +149,20 @@ function initializeResultsScrollbar() {
     );
 
     track.dataset.hasResults = String(isDesktop && isSearchView && hasResults);
-    track.dataset.active = String(hasOverflow);
-    track.style.height = `${
-      isDesktop && isSearchView && hasResults
-        ? Math.min(results.clientHeight, scrollContentHeight)
-        : 0
-    }px`;
-
-    if (!hasOverflow) {
-      thumb.style.height = "0px";
-      thumb.style.transform = "translateY(0)";
-      return;
-    }
-
-    const trackHeight = track.clientHeight;
-    const thumbHeight = Math.min(
-      trackHeight,
-      (trackHeight * results.clientHeight) / results.scrollHeight,
-    );
-    const thumbTravel = trackHeight - thumbHeight;
-    const scrollTravel = results.scrollHeight - results.clientHeight;
-    const thumbTop = (results.scrollTop / scrollTravel) * thumbTravel;
-
-    thumb.style.height = `${thumbHeight}px`;
-    thumb.style.transform = `translateY(${thumbTop}px)`;
+    scrollRegion.update({
+      enabled: isDesktop && isSearchView,
+      hasContent: hasResults,
+      railHeight: Math.min(results.clientHeight, scrollContentHeight),
+    });
   };
 
-  const scrollToTrackPosition = (clientY, offset) => {
-    const trackRect = track.getBoundingClientRect();
-    const thumbHeight = thumb.getBoundingClientRect().height;
-    const thumbTravel = track.clientHeight - thumbHeight;
-
-    if (thumbTravel <= 0) return;
-
-    const thumbTop = Math.max(
-      0,
-      Math.min(
-        track.clientHeight - thumbHeight,
-        clientY - trackRect.top - offset,
-      ),
-    );
-    const scrollTravel = results.scrollHeight - results.clientHeight;
-
-    results.scrollTop = (thumbTop / thumbTravel) * scrollTravel;
-  };
-
-  results.addEventListener("scroll", update, { passive: true });
-  track.addEventListener("pointerdown", (event) => {
-    if (track.dataset.active !== "true") return;
-
-    event.preventDefault();
-    const thumbRect = thumb.getBoundingClientRect();
-    dragOffset =
-      event.target === thumb
-        ? event.clientY - thumbRect.top
-        : thumbRect.height / 2;
-    scrollToTrackPosition(event.clientY, dragOffset);
-    track.setPointerCapture(event.pointerId);
+  const scrollRegion = createScrollRegion({
+    viewport: results,
+    rail: track,
+    thumb,
+    onScroll: update,
   });
-  track.addEventListener("pointermove", (event) => {
-    if (dragOffset !== null) {
-      scrollToTrackPosition(event.clientY, dragOffset);
-    }
-  });
-  const endDrag = () => {
-    dragOffset = null;
-  };
-  track.addEventListener("pointerup", endDrag);
-  track.addEventListener("pointercancel", endDrag);
-  track.addEventListener("lostpointercapture", endDrag);
-  track.addEventListener(
-    "wheel",
-    (event) => {
-      if (track.dataset.active !== "true") return;
-
-      event.preventDefault();
-      results.scrollTop += event.deltaY;
-    },
-    { passive: false },
-  );
+  window.addEventListener("pagehide", scrollRegion.cancelDrag);
 
   const resizeObserver = new ResizeObserver(update);
   resizeObserver.observe(appHeader);
@@ -530,6 +458,12 @@ function setAppView(view) {
   const adminLink = document.getElementById("admin-link");
   const adminIcon = adminLink.querySelector("span");
   const isAdminView = view === "admin";
+  const shell = document.getElementById("app-shell");
+  if (isAdminView) {
+    shell.classList.add("admin-container");
+  } else {
+    shell.classList.remove("admin-container");
+  }
 
   adminLink.href = isAdminView ? "#search" : "#admin";
   adminLink.setAttribute(

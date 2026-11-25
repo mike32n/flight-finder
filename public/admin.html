@@ -10,6 +10,7 @@
     <link rel="stylesheet" href="/css/admin.css" />
 
     <script src="/js/theme.js" defer></script>
+    <script src="/js/scroll-region.js" defer></script>
     <script src="/js/admin.js" defer></script>
   </head>
 
@@ -40,7 +41,13 @@
       </header>
 
       <section id="admin-content" aria-label="Plan settings" hidden>
-        <div class="admin-table-wrapper">
+        <div
+          id="admin-matrix"
+          class="admin-table-wrapper"
+          role="region"
+          aria-label="Plan policy matrix"
+          tabindex="0"
+        >
           <table id="plan-policies-table" class="admin-table">
             <thead>
               <tr>
@@ -52,6 +59,9 @@
             </thead>
             <tbody id="plan-policies-body"></tbody>
           </table>
+        </div>
+        <div id="admin-scrollbar" aria-hidden="true">
+          <div id="admin-scrollbar-thumb"></div>
         </div>
       </section>
     </main>

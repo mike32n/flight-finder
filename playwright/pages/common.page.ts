@@ -74,10 +74,10 @@ export default class CommonPage {
             probe[type] = {
               persisted: event.persisted,
               trusted: event.isTrusted,
-              timestamp: performance.now(),
+              timestamp: event.timeStamp,
             };
           },
-          // Record restoration before the application's pageshow handler fetches /me.
+          // Use the event boundary even if this observer runs after application handlers.
           { capture: true, once: true },
         );
       }
