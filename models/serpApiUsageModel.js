@@ -203,4 +203,235 @@ async function reserveCredit({
   });
 }
 
-module.exports = { createOpenUsagePeriod, reserveCredit };
+const OUTCOME_STATES = new Map([
+  ["provider_success_results", "billable"],
+  ["provider_success_empty", "billable"],
+  ["transport_timeout", "uncertain"],
+  ["transport_failure", "uncertain"],
+  ["request_aborted_unknown", "uncertain"],
+  ["provider_response_unclassifiable", "uncertain"],
+  ["provider_outcome_pending", "uncertain"],
+  ["provider_outcome_unknown", "uncertain"],
+]);
+const RELEASE_REASONS = new Set([
+  "cancelled_before_authorization",
+  "expired_before_authorization",
+]);
+
+function lifecycleRejection(reason) {
+  return { status: "rejected", reason, dispatchAllowed: false };
+}
+
+function lifecycleResult(status, operation) {
+  return {
+    status,
+    operationId: operation.id,
+    periodId: operation.period_id,
+    state: operation.state,
+    dispatchAuthorizedAt: operation.dispatch_authorized_at,
+    resolvedAt: operation.resolved_at,
+    classification: operation.outcome_classification,
+    providerSearchId: operation.provider_search_id,
+    providerStatus: operation.provider_status,
+    dispatchAllowed: false,
+  };
+}
+
+// All lifecycle methods check period existence, identity, operation, then period binding.
+async function readLifecycleOperation(sql, operationId, periodId, accountScope, providerPeriodKey) {
+  const period = await sql.get("SELECT * FROM serpapi_usage_periods WHERE id = ?", [periodId]);
+  if (!period) return { reason: "period_missing" };
+  if (period.account_scope !== accountScope || period.provider_period_key !== providerPeriodKey) {
+    return { reason: "period_mismatch" };
+  }
+  const operation = await sql.get("SELECT * FROM serpapi_usage_operations WHERE id = ?", [operationId]);
+  if (!operation) return { reason: "operation_missing" };
+  if (operation.period_id !== periodId) return { reason: "period_mismatch" };
+  return { period, operation };
+}
+
+function requireSingleLifecycleChange(result) {
+  if (result.changes !== 1) {
+    throw new Error("Ledger lifecycle transition must update exactly one operation.");
+  }
+}
+
+async function authorizeDispatch({ operationId, periodId, accountScope, providerPeriodKey } = {}) {
+  requireIdentifier("operationId", operationId);
+  if (!validateIdentity({ periodId, accountScope, providerPeriodKey })) {
+    return lifecycleRejection("period_identity_unavailable");
+  }
+
+  return runLedgerTransaction(async (sql) => {
+    const { now } = await sql.get(CURRENT_TIME_SQL);
+    const { period, operation, reason } = await readLifecycleOperation(
+      sql, operationId, periodId, accountScope, providerPeriodKey,
+    );
+    if (reason) return lifecycleRejection(reason);
+    if (period.state !== "open") return lifecycleRejection("period_closed");
+    if (period.provider_period_start_at !== null && now < period.provider_period_start_at) {
+      return lifecycleRejection("period_not_started");
+    }
+    if (period.provider_period_end_at !== null && now >= period.provider_period_end_at) {
+      return lifecycleRejection("period_ended");
+    }
+    if (operation.state === "dispatch_authorized") return lifecycleRejection("already_authorized");
+    if (operation.state === "uncertain") return lifecycleRejection("operation_uncertain");
+    if (operation.state === "billable" || operation.state === "released") {
+      return lifecycleRejection("operation_terminal");
+    }
+    if (
+      operation.state !== "reserved" || operation.dispatch_authorized_at !== null
+      || operation.resolved_at !== null
+    ) {
+      return lifecycleRejection("invalid_operation_state");
+    }
+    if (operation.provider_search_id !== null || operation.provider_status !== null) {
+      return lifecycleRejection("evidence_conflict");
+    }
+    if (now < operation.reserved_at) return lifecycleRejection("clock_regression");
+    if (now >= operation.reservation_expires_at) return lifecycleRejection("reservation_expired");
+
+    requireSingleLifecycleChange(await sql.run(
+      `UPDATE serpapi_usage_operations SET state = ?, dispatch_authorized_at = ?
+       WHERE id = ? AND period_id = ? AND state = ?
+         AND dispatch_authorized_at IS NULL AND resolved_at IS NULL
+         AND reserved_at <= ? AND reservation_expires_at > ?`,
+      ["dispatch_authorized", now, operationId, periodId, "reserved", now, now],
+    ));
+    return {
+      status: "authorized", operationId, periodId,
+      dispatchAuthorizedAt: now, dispatchAllowed: true,
+    };
+  });
+}
+
+async function recordProviderOutcome({
+  operationId,
+  periodId,
+  accountScope,
+  providerPeriodKey,
+  classification,
+  providerSearchId = null,
+  providerStatus = null,
+} = {}) {
+  requireIdentifier("operationId", operationId);
+  const identityAvailable = validateIdentity({ periodId, accountScope, providerPeriodKey });
+  const target = OUTCOME_STATES.get(classification);
+  if (!target) throw new TypeError("Unsupported provider outcome classification.");
+  // Only opaque IDs and status labels are accepted, not URLs, errors or response objects.
+  if (providerSearchId !== null && (
+    typeof providerSearchId !== "string" || providerSearchId.length === 0
+    || providerSearchId.length > 128 || /[^A-Za-z0-9_-]/.test(providerSearchId)
+  )) {
+    throw new TypeError("providerSearchId must be null or an opaque token of at most 128 characters.");
+  }
+  if (providerStatus !== null && (
+    typeof providerStatus !== "string" || !/^[A-Za-z]/.test(providerStatus)
+    || providerStatus.length > 64 || /[^A-Za-z0-9_-]/.test(providerStatus)
+  )) {
+    throw new TypeError("providerStatus must be null or a status label of at most 64 characters.");
+  }
+  if (!identityAvailable) return lifecycleRejection("period_identity_unavailable");
+
+  return runLedgerTransaction(async (sql) => {
+    const { now } = await sql.get(CURRENT_TIME_SQL);
+    const { operation, reason } = await readLifecycleOperation(
+      sql, operationId, periodId, accountScope, providerPeriodKey,
+    );
+    if (reason) return lifecycleRejection(reason);
+    if (operation.state === "released") return lifecycleRejection("terminal_contradiction");
+
+    const identical = operation.state === target
+      && operation.outcome_classification === classification
+      && operation.provider_search_id === providerSearchId
+      && operation.provider_status === providerStatus;
+    if (identical) return lifecycleResult("unchanged", operation);
+    if (operation.state === "billable") return lifecycleRejection("terminal_conflict");
+    if (operation.state !== "dispatch_authorized" && operation.state !== "uncertain") {
+      return lifecycleRejection("not_authorized");
+    }
+    if (operation.provider_search_id !== null && operation.provider_search_id !== providerSearchId) {
+      return lifecycleRejection("evidence_conflict");
+    }
+    if (operation.state === "uncertain" && target === "uncertain") {
+      return lifecycleRejection("outcome_conflict");
+    }
+    if (now < operation.reserved_at || now < operation.dispatch_authorized_at) {
+      return lifecycleRejection("clock_regression");
+    }
+
+    const resolvedAt = target === "billable" ? now : null;
+    requireSingleLifecycleChange(await sql.run(
+      `UPDATE serpapi_usage_operations
+       SET state = ?, outcome_classification = ?, provider_search_id = ?,
+           provider_status = ?, resolved_at = ?
+       WHERE id = ? AND period_id = ? AND state = ?
+         AND dispatch_authorized_at IS NOT NULL AND resolved_at IS NULL`,
+      [target, classification, providerSearchId, providerStatus, resolvedAt,
+        operationId, periodId, operation.state],
+    ));
+    return lifecycleResult("recorded", {
+      ...operation, state: target, outcome_classification: classification,
+      provider_search_id: providerSearchId, provider_status: providerStatus, resolved_at: resolvedAt,
+    });
+  });
+}
+
+async function releaseUndispatchedReservation({
+  operationId, periodId, accountScope, providerPeriodKey, reason,
+} = {}) {
+  requireIdentifier("operationId", operationId);
+  const identityAvailable = validateIdentity({ periodId, accountScope, providerPeriodKey });
+  if (!RELEASE_REASONS.has(reason)) throw new TypeError("Unsupported reservation release reason.");
+  if (!identityAvailable) return lifecycleRejection("period_identity_unavailable");
+
+  return runLedgerTransaction(async (sql) => {
+    const { now } = await sql.get(CURRENT_TIME_SQL);
+    const { operation, reason: lookupReason } = await readLifecycleOperation(
+      sql, operationId, periodId, accountScope, providerPeriodKey,
+    );
+    if (lookupReason) return lifecycleRejection(lookupReason);
+    if (operation.state === "released") {
+      if (
+        operation.outcome_classification === reason && operation.dispatch_authorized_at === null
+        && operation.provider_search_id === null && operation.provider_status === null
+      ) {
+        return lifecycleResult("unchanged", operation);
+      }
+      return lifecycleRejection("release_conflict");
+    }
+    if (
+      operation.state !== "reserved" || operation.dispatch_authorized_at !== null
+      || operation.resolved_at !== null
+    ) {
+      return lifecycleRejection("not_reserved");
+    }
+    if (operation.provider_search_id !== null || operation.provider_status !== null) {
+      return lifecycleRejection("evidence_conflict");
+    }
+    if (now < operation.reserved_at) return lifecycleRejection("clock_regression");
+    if (reason === "expired_before_authorization" && now < operation.reservation_expires_at) {
+      return lifecycleRejection("not_expired");
+    }
+    requireSingleLifecycleChange(await sql.run(
+      `UPDATE serpapi_usage_operations SET state = ?, outcome_classification = ?, resolved_at = ?
+       WHERE id = ? AND period_id = ? AND state = ?
+         AND dispatch_authorized_at IS NULL AND resolved_at IS NULL AND reserved_at <= ?
+         AND (? = ? OR reservation_expires_at <= ?)`,
+      ["released", reason, now, operationId, periodId, "reserved", now,
+        reason, "cancelled_before_authorization", now],
+    ));
+    return lifecycleResult("released", {
+      ...operation, state: "released", outcome_classification: reason, resolved_at: now,
+    });
+  });
+}
+
+module.exports = {
+  createOpenUsagePeriod,
+  reserveCredit,
+  authorizeDispatch,
+  recordProviderOutcome,
+  releaseUndispatchedReservation,
+};

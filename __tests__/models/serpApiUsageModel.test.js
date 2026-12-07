@@ -643,4 +643,747 @@ describe("SerpAPI usage model", () => {
     expect(await read("SELECT * FROM serpapi_usage_operations")).toEqual([]);
     await expect(reserve()).resolves.toMatchObject({ status: "reserved" });
   }, 15000);
+
+  describe("operation lifecycle", () => {
+    const operationIdentity = { ...identity, operationId: reservation.operationId };
+    const success = {
+      classification: "provider_success_results", providerSearchId: "search-1", providerStatus: "Success",
+    };
+    const ambiguous = {
+      classification: "transport_timeout", providerSearchId: "search-1", providerStatus: "Processing",
+    };
+    const methods = ["authorizeDispatch", "recordProviderOutcome", "releaseUndispatchedReservation"];
+    let now;
+
+    beforeEach(async () => {
+      now = 1000;
+      mockClock();
+      await create();
+      await reserve();
+    });
+
+    function mockClock() {
+      const originalGet = sqlite3.Database.prototype.get;
+      jest.spyOn(sqlite3.Database.prototype, "get").mockImplementation(function (statement, parameters, finish) {
+        if (statement === timeSql) {
+          finish.call(this, null, { now });
+          return this;
+        }
+        return originalGet.call(this, statement, parameters, finish);
+      });
+    }
+
+    async function lifecycleClients() {
+      const contenders = await clients();
+      // Reloading sqlite3 in an isolated module reinstalls its shared prototype methods.
+      mockClock();
+      return contenders;
+    }
+
+    function authorize(overrides = {}) {
+      return model.authorizeDispatch({ ...operationIdentity, ...overrides });
+    }
+
+    function record(overrides = {}) {
+      return model.recordProviderOutcome({ ...operationIdentity, ...success, ...overrides });
+    }
+
+    function release(overrides = {}) {
+      return model.releaseUndispatchedReservation({
+        ...operationIdentity, reason: "cancelled_before_authorization", ...overrides,
+      });
+    }
+
+    async function row() {
+      const [operation] = await read(
+        "SELECT * FROM serpapi_usage_operations WHERE id = ?", [reservation.operationId],
+      );
+      return operation;
+    }
+
+    function immutable(operation) {
+      return {
+        id: operation.id,
+        period_id: operation.period_id,
+        request_fingerprint: operation.request_fingerprint,
+        reserved_at: operation.reserved_at,
+        reservation_expires_at: operation.reservation_expires_at,
+      };
+    }
+
+    async function prepareMutation(method) {
+      if (method === "recordProviderOutcome") await authorize();
+      if (method === "authorizeDispatch") return () => authorize();
+      if (method === "recordProviderOutcome") return () => record();
+      return () => release();
+    }
+
+    function inputFor(method, overrides = {}) {
+      return {
+        ...operationIdentity,
+        ...(method === "recordProviderOutcome" ? success : {}),
+        ...(method === "releaseUndispatchedReservation" ? { reason: "cancelled_before_authorization" } : {}),
+        ...overrides,
+      };
+    }
+
+    function rejection(reason) {
+      return { status: "rejected", reason, dispatchAllowed: false };
+    }
+
+    test("commits fresh authorization exactly once without changing reservation inputs", async () => {
+      const before = await row();
+      now = 1005;
+      await expect(authorize()).resolves.toEqual({
+        status: "authorized", operationId: reservation.operationId, periodId: identity.periodId,
+        dispatchAuthorizedAt: 1005, dispatchAllowed: true,
+      });
+      const after = await row();
+      expect(immutable(after)).toEqual(immutable(before));
+      expect(after).toMatchObject({
+        state: "dispatch_authorized", dispatch_authorized_at: 1005, resolved_at: null,
+        provider_search_id: null, provider_status: null, outcome_classification: null,
+      });
+      await expect(authorize()).resolves.toEqual(rejection("already_authorized"));
+      expect(await row()).toEqual(after);
+    });
+
+    test.each([1059, 1060, 1061])("checks reservation expiry at SQLite time %i", async (clock) => {
+      now = clock;
+      const before = await row();
+      if (clock < 1060) {
+        await expect(authorize()).resolves.toMatchObject({ status: "authorized", dispatchAllowed: true });
+      } else {
+        await expect(authorize()).resolves.toEqual(rejection("reservation_expired"));
+        expect(await row()).toEqual(before);
+      }
+    });
+
+    test.each([
+      [1000, null, null],
+      [1001, null, "period_not_started"],
+      [900, 1000, "period_ended"],
+      [900, 1001, null],
+      [null, 1000, "period_ended"],
+      [null, 1001, null],
+    ])("enforces start-inclusive/end-exclusive boundaries (%p, %p)", async (start, end, reason) => {
+      await ledger.runLedgerTransaction((sql) => sql.run(
+        `UPDATE serpapi_usage_periods SET provider_period_start_at = ?, provider_period_end_at = ?
+         WHERE id = ?`, [start, end, identity.periodId],
+      ));
+      if (reason) {
+        const before = await row();
+        await expect(authorize()).resolves.toEqual(rejection(reason));
+        expect(await row()).toEqual(before);
+      } else {
+        await expect(authorize()).resolves.toMatchObject({ status: "authorized", dispatchAllowed: true });
+      }
+    });
+
+    test("rejects authorization of a closed period", async () => {
+      await ledger.runLedgerTransaction((sql) =>
+        sql.run("UPDATE serpapi_usage_periods SET state = ? WHERE id = ?", ["closed", identity.periodId]),
+      );
+      await expect(authorize()).resolves.toEqual(rejection("period_closed"));
+      expect((await row()).state).toBe("reserved");
+    });
+
+    test.each(methods)("%s uses consistent period/identity/operation validation precedence", async (method) => {
+      const before = await row();
+      for (const [overrides, reason] of [
+        [{ periodId: "missing", operationId: "missing" }, "period_missing"],
+        [{ accountScope: "wrong", operationId: "missing" }, "period_mismatch"],
+        [{ providerPeriodKey: "wrong" }, "period_mismatch"],
+        [{ operationId: "missing" }, "operation_missing"],
+      ]) {
+        await expect(model[method](inputFor(method, overrides))).resolves.toEqual(rejection(reason));
+      }
+      const other = { ...identity, periodId: "other-period", accountScope: "other-account" };
+      await create(other);
+      await expect(model[method](inputFor(method, other))).resolves.toEqual(rejection("period_mismatch"));
+      expect(await row()).toEqual(before);
+    });
+
+    test.each(methods.flatMap((method) =>
+      ["operationId", "periodId", "accountScope", "providerPeriodKey"].map((name) => [method, name]),
+    ))("%s rejects blank %s before transaction entry", async (method, name) => {
+      await ledger.closeLedgerDb();
+      await expect(model[method](inputFor(method, { [name]: " \t\r\n\v\f " }))).rejects.toThrow(TypeError);
+    });
+
+    test.each(methods)("%s fails closed when period identity is unavailable", async (method) => {
+      await ledger.closeLedgerDb();
+      await expect(model[method](inputFor(method, { accountScope: null })))
+        .resolves.toEqual(rejection("period_identity_unavailable"));
+    });
+
+    test.each([
+      ["dispatch_authorized", "already_authorized"],
+      ["uncertain", "operation_uncertain"],
+      ["billable", "operation_terminal"],
+      ["released", "operation_terminal"],
+    ])("never grants another authorization from %s", async (state, reason) => {
+      if (state === "released") await release();
+      else {
+        await authorize();
+        if (state === "uncertain") await record(ambiguous);
+        if (state === "billable") await record();
+      }
+      const before = await row();
+      await expect(authorize()).resolves.toEqual(rejection(reason));
+      expect(await row()).toEqual(before);
+    });
+
+    test("rejects clock regression before authorization", async () => {
+      now = 999;
+      const before = await row();
+      await expect(authorize()).resolves.toEqual(rejection("clock_regression"));
+      expect(await row()).toEqual(before);
+    });
+
+    test("grants exactly one authorization across independent connections", async () => {
+      const contenders = await lifecycleClients();
+      const start = deferred();
+      const pending = contenders.map(async (client) => {
+        await start.promise;
+        return client.authorizeDispatch(operationIdentity);
+      });
+      start.resolve();
+      const results = await Promise.all(pending);
+      expect(results.filter((result) => result.dispatchAllowed === true)).toHaveLength(1);
+      expect(results.filter((result) => result.reason === "already_authorized")).toHaveLength(2);
+      expect((await row()).dispatch_authorized_at).toBe(1000);
+    });
+
+    test("fails closed after a committed authorization loses its database acknowledgement", async () => {
+      const originalRun = sqlite3.Database.prototype.run;
+      const failure = Object.assign(new Error("Lost commit acknowledgement"), { code: "SQLITE_IOERR" });
+      const diagnostic = jest.spyOn(console, "error").mockImplementation(() => {});
+      const statements = jest.spyOn(sqlite3.Database.prototype, "run")
+        .mockImplementation(function (statement, parameters, finish) {
+          if (statement === "COMMIT") {
+            return originalRun.call(this, statement, parameters, function (error) {
+              finish.call(this, error || failure);
+            });
+          }
+          return originalRun.call(this, statement, parameters, finish);
+        });
+      await expect(authorize()).rejects.toBe(failure);
+      expect(failure.rollbackError).toMatchObject({ code: "SQLITE_ERROR" });
+      expect(diagnostic).toHaveBeenCalled();
+      statements.mockRestore();
+      await expect(authorize()).rejects.toThrow("outcome is unsafe");
+      await ledger.closeLedgerDb();
+      await ledger.initLedgerDb();
+      await expect(authorize()).resolves.toEqual(rejection("already_authorized"));
+      expect((await row()).state).toBe("dispatch_authorized");
+    });
+
+    test("does not expose dispatch permission while COMMIT acknowledgement is pending", async () => {
+      const originalRun = sqlite3.Database.prototype.run;
+      const committed = deferred();
+      const acknowledge = deferred();
+      const statements = jest.spyOn(sqlite3.Database.prototype, "run")
+        .mockImplementation(function (statement, parameters, finish) {
+          if (statement === "COMMIT") {
+            return originalRun.call(this, statement, parameters, function (error) {
+              committed.resolve();
+              acknowledge.promise.then(() => finish.call(this, error));
+            });
+          }
+          return originalRun.call(this, statement, parameters, finish);
+        });
+      let completed = false;
+      const pending = authorize().then((result) => {
+        completed = true;
+        return result;
+      });
+      try {
+        await expectStarted(committed, pending);
+        expect(completed).toBe(false);
+      } finally {
+        acknowledge.resolve();
+      }
+      await expect(pending).resolves.toMatchObject({ dispatchAllowed: true });
+      statements.mockRestore();
+      await expect(authorize()).resolves.toEqual(rejection("already_authorized"));
+    });
+
+    test.each([
+      ["provider_success_results", "billable"],
+      ["provider_success_empty", "billable"],
+      ["transport_timeout", "uncertain"],
+      ["transport_failure", "uncertain"],
+      ["request_aborted_unknown", "uncertain"],
+      ["provider_response_unclassifiable", "uncertain"],
+      ["provider_outcome_pending", "uncertain"],
+      ["provider_outcome_unknown", "uncertain"],
+    ])("records %s as %s without releasing exposure", async (classification, state) => {
+      const before = await row();
+      await authorize();
+      now = 1001;
+      await expect(record({ classification })).resolves.toEqual({
+        status: "recorded", operationId: reservation.operationId, periodId: identity.periodId,
+        state, dispatchAuthorizedAt: 1000,
+        resolvedAt: state === "billable" ? 1001 : null, classification,
+        providerSearchId: "search-1", providerStatus: "Success", dispatchAllowed: false,
+      });
+      const after = await row();
+      expect(immutable(after)).toEqual(immutable(before));
+      expect(after.dispatch_authorized_at).toBe(1000);
+      await expect(reserve({ operationId: "another" }))
+        .resolves.toMatchObject({ status: "reserved", exposure: 2, remainingCapacity: 198 });
+    });
+
+    test("does not infer nonbilling from a provider Error status", async () => {
+      await authorize();
+      await expect(record({
+        classification: "provider_response_unclassifiable", providerStatus: "Error",
+      })).resolves.toMatchObject({ state: "uncertain", resolvedAt: null });
+      expect((await row()).state).toBe("uncertain");
+    });
+
+    test.each([
+      undefined, null, "", "released", "provider_nonbillable_error", "no_results", "__proto__", {}, 42,
+    ])("rejects unsupported classification %p before a transaction", async (classification) => {
+      await ledger.closeLedgerDb();
+      await expect(record({ classification })).rejects.toThrow(TypeError);
+    });
+
+    test.each(["providerSearchId", "providerStatus"].flatMap((name) =>
+      [{}, 42, "", " \t", "https://example.invalid/path", "message with spaces",
+        "valid\n", "valid\r", "x".repeat(129)].map((value) => [name, value]),
+    ))("rejects unsafe metadata %s = %p before a transaction", async (name, value) => {
+      await ledger.closeLedgerDb();
+      await expect(record({ [name]: value })).rejects.toThrow(TypeError);
+    });
+
+    test("accepts nullable metadata without inventing a provider identifier or status", async () => {
+      await authorize();
+      await expect(record({ providerSearchId: null, providerStatus: null }))
+        .resolves.toMatchObject({ state: "billable", providerSearchId: null, providerStatus: null });
+    });
+
+    test("does not record a provider outcome for a never-authorized reservation", async () => {
+      const before = await row();
+      await expect(record()).resolves.toEqual(rejection("not_authorized"));
+      expect(await row()).toEqual(before);
+    });
+
+    test.each(["dispatch_authorized", "uncertain"])(
+      "allows late definitive settlement of %s after closure and a subsequent period",
+      async (state) => {
+        const original = await row();
+        await authorize();
+        if (state === "uncertain") await record(ambiguous);
+        await ledger.runLedgerTransaction((sql) =>
+          sql.run("UPDATE serpapi_usage_periods SET state = ? WHERE id = ?", ["closed", identity.periodId]),
+        );
+        await create({ periodId: "next-period", providerPeriodKey: "next-cycle" });
+        now = 2000;
+        await expect(record()).resolves.toMatchObject({
+          status: "recorded", periodId: identity.periodId, state: "billable",
+          resolvedAt: 2000, dispatchAuthorizedAt: 1000,
+        });
+        const settled = await row();
+        expect(immutable(settled)).toEqual(immutable(original));
+        const [{ exposure }] = await read(
+          `SELECT COUNT(*) AS exposure FROM serpapi_usage_operations
+           WHERE period_id = ? AND state IN ('reserved', 'dispatch_authorized', 'uncertain', 'billable')`,
+          [identity.periodId],
+        );
+        expect(exposure).toBe(1);
+        await expect(reserve({
+          operationId: "next-operation", periodId: "next-period", providerPeriodKey: "next-cycle",
+        })).resolves.toMatchObject({ exposure: 1, remainingCapacity: 199 });
+      },
+    );
+
+    test("can attach a first provider ID when uncertainty resolves definitively", async () => {
+      await authorize();
+      await record({ ...ambiguous, providerSearchId: null, providerStatus: null });
+      await expect(record()).resolves.toMatchObject({
+        status: "recorded", state: "billable", providerSearchId: "search-1", providerStatus: "Success",
+      });
+    });
+
+    test.each(["provider_success_results", "transport_timeout"])(
+      "replays identical %s without changing timestamps or metadata",
+      async (classification) => {
+        await authorize();
+        const first = await record({ classification });
+        const before = await row();
+        now = 999;
+        await expect(record({ classification })).resolves.toEqual({ ...first, status: "unchanged" });
+        expect(await row()).toEqual(before);
+      },
+    );
+
+    test.each([
+      { classification: "provider_success_empty" },
+      { classification: "transport_timeout" },
+      { providerSearchId: "different-search" },
+      { providerSearchId: null },
+      { providerStatus: "Different" },
+    ])("never overwrites a terminal billable outcome: %p", async (overrides) => {
+      await authorize();
+      await record();
+      const before = await row();
+      await expect(record(overrides)).resolves.toEqual(rejection("terminal_conflict"));
+      expect(await row()).toEqual(before);
+    });
+
+    test("does not enrich previously terminal metadata", async () => {
+      await authorize();
+      await record({ providerSearchId: null, providerStatus: null });
+      const before = await row();
+      await expect(record()).resolves.toEqual(rejection("terminal_conflict"));
+      expect(await row()).toEqual(before);
+    });
+
+    test.each(["different-search", null])("never replaces a known provider ID with %p", async (providerSearchId) => {
+      await authorize();
+      await record(ambiguous);
+      const before = await row();
+      await expect(record({ providerSearchId })).resolves.toEqual(rejection("evidence_conflict"));
+      expect(await row()).toEqual(before);
+    });
+
+    test.each([
+      { classification: "transport_failure" },
+      { providerStatus: "Different" },
+    ])("only permits identical uncertain replay, not %p", async (overrides) => {
+      await authorize();
+      await record(ambiguous);
+      const before = await row();
+      await expect(record({ ...ambiguous, ...overrides })).resolves.toEqual(rejection("outcome_conflict"));
+      expect(await row()).toEqual(before);
+    });
+
+    test.each(["provider_success_results", "transport_timeout"])(
+      "rejects a new %s observation when the clock precedes authorization",
+      async (classification) => {
+        now = 1005;
+        await authorize();
+        const before = await row();
+        now = 1004;
+        await expect(record({ classification })).resolves.toEqual(rejection("clock_regression"));
+        expect(await row()).toEqual(before);
+      },
+    );
+
+    test.each([
+      "provider_success_results", "provider_success_empty", "transport_timeout", "transport_failure",
+      "request_aborted_unknown", "provider_response_unclassifiable", "provider_outcome_pending",
+      "provider_outcome_unknown",
+    ])("reports a terminal contradiction for released-then-%s evidence", async (classification) => {
+      await release();
+      const before = await row();
+      await expect(record({ classification })).resolves.toEqual(rejection("terminal_contradiction"));
+      expect(await row()).toEqual(before);
+    });
+
+    test("releases a cancellation before authorization without altering immutable inputs", async () => {
+      const before = await row();
+      now = 1001;
+      await expect(release()).resolves.toEqual({
+        status: "released", operationId: reservation.operationId, periodId: identity.periodId,
+        state: "released", dispatchAuthorizedAt: null,
+        resolvedAt: 1001, classification: "cancelled_before_authorization",
+        providerSearchId: null, providerStatus: null, dispatchAllowed: false,
+      });
+      expect(immutable(await row())).toEqual(immutable(before));
+      await expect(reserve({ operationId: "after-release" }))
+        .resolves.toMatchObject({ exposure: 1, remainingCapacity: 199 });
+    });
+
+    test.each([1059, 1060, 1061])("checks expiry release at SQLite time %i", async (clock) => {
+      now = clock;
+      const before = await row();
+      const pending = release({ reason: "expired_before_authorization" });
+      if (clock < 1060) {
+        await expect(pending).resolves.toEqual(rejection("not_expired"));
+        expect(await row()).toEqual(before);
+      } else {
+        await expect(pending).resolves.toMatchObject({
+          status: "released", resolvedAt: clock, classification: "expired_before_authorization",
+        });
+      }
+    });
+
+    test.each(["cancelled_before_authorization", "expired_before_authorization"])(
+      "replays %s unchanged and rejects a conflicting reason",
+      async (reason) => {
+        now = 1060;
+        const first = await release({ reason });
+        const before = await row();
+        now = 999;
+        await expect(release({ reason })).resolves.toEqual({ ...first, status: "unchanged" });
+        const other = reason === "cancelled_before_authorization"
+          ? "expired_before_authorization" : "cancelled_before_authorization";
+        await expect(release({ reason: other })).resolves.toEqual(rejection("release_conflict"));
+        expect(await row()).toEqual(before);
+      },
+    );
+
+    test.each([undefined, null, "", "timeout", "provider_nonbillable_error", {}])(
+      "rejects unsupported release reason %p",
+      async (reason) => {
+        await ledger.closeLedgerDb();
+        await expect(release({ reason })).rejects.toThrow(TypeError);
+      },
+    );
+
+    test.each(["dispatch_authorized", "uncertain", "billable"])("never releases %s", async (state) => {
+      await authorize();
+      if (state === "uncertain") await record(ambiguous);
+      if (state === "billable") await record();
+      const before = await row();
+      now = 2000;
+      for (const reason of ["cancelled_before_authorization", "expired_before_authorization"]) {
+        await expect(release({ reason })).resolves.toEqual(rejection("not_reserved"));
+      }
+      expect(await row()).toEqual(before);
+    });
+
+    test("allows safe reserved cleanup for a closed original period", async () => {
+      await ledger.runLedgerTransaction((sql) =>
+        sql.run("UPDATE serpapi_usage_periods SET state = ? WHERE id = ?", ["closed", identity.periodId]),
+      );
+      await expect(release()).resolves.toMatchObject({ status: "released" });
+    });
+
+    test("does not fabricate a resolution timestamp after clock regression", async () => {
+      const before = await row();
+      now = 999;
+      await expect(release()).resolves.toEqual(rejection("clock_regression"));
+      expect(await row()).toEqual(before);
+    });
+
+    test.each(["provider_search_id", "provider_status"])(
+      "never authorizes or refunds a reserved row with contradictory %s evidence",
+      async (column) => {
+        await ledger.runLedgerTransaction((sql) =>
+          sql.run(`UPDATE serpapi_usage_operations SET ${column} = ? WHERE id = ?`, ["unexpected", reservation.operationId]),
+        );
+        const before = await row();
+        await expect(authorize()).resolves.toEqual(rejection("evidence_conflict"));
+        await expect(release()).resolves.toEqual(rejection("evidence_conflict"));
+        expect(await row()).toEqual(before);
+      },
+    );
+
+    test("has one winner when authorization races with cancellation across connections", async () => {
+      const [first, second] = await lifecycleClients();
+      const start = deferred();
+      const auth = start.promise.then(() => first.authorizeDispatch(operationIdentity));
+      const cancel = start.promise.then(() => second.releaseUndispatchedReservation({
+        ...operationIdentity, reason: "cancelled_before_authorization",
+      }));
+      start.resolve();
+      const results = await Promise.all([auth, cancel]);
+      expect(results.filter((result) => ["authorized", "released"].includes(result.status))).toHaveLength(1);
+      expect(results.filter((result) => result.status === "rejected")).toHaveLength(1);
+      if (results[0].dispatchAllowed) {
+        expect(results[1]).toEqual(rejection("not_reserved"));
+        expect((await row()).state).toBe("dispatch_authorized");
+      } else {
+        expect(results[0]).toEqual(rejection("operation_terminal"));
+        expect((await row()).state).toBe("released");
+      }
+    });
+
+    test.each([true, false])("serializes concurrent settlement with identical=%p evidence", async (identical) => {
+      await authorize();
+      const [first, second] = await lifecycleClients();
+      const start = deferred();
+      const pending = [first, second].map((client, index) => start.promise.then(() =>
+        client.recordProviderOutcome({
+          ...operationIdentity, ...success,
+          classification: !identical && index === 1 ? "provider_success_empty" : success.classification,
+        }),
+      ));
+      start.resolve();
+      const results = await Promise.all(pending);
+      expect(results.filter((result) => result.status === "recorded")).toHaveLength(1);
+      if (identical) {
+        expect(results.filter((result) => result.status === "unchanged")).toHaveLength(1);
+      } else {
+        expect(results.filter((result) => result.reason === "terminal_conflict")).toHaveLength(1);
+      }
+      expect((await row()).state).toBe("billable");
+    });
+
+    test("cannot settle before authorization wins its transaction", async () => {
+      const [first, second] = await lifecycleClients();
+      const start = deferred();
+      const auth = start.promise.then(() => first.authorizeDispatch(operationIdentity));
+      const settlement = start.promise.then(() =>
+        second.recordProviderOutcome({ ...operationIdentity, ...success }),
+      );
+      start.resolve();
+      const [authorization, outcome] = await Promise.all([auth, settlement]);
+      expect(authorization.dispatchAllowed).toBe(true);
+      if (outcome.status === "recorded") {
+        expect((await row()).state).toBe("billable");
+      } else {
+        expect(outcome).toEqual(rejection("not_authorized"));
+        expect((await row()).state).toBe("dispatch_authorized");
+      }
+    });
+
+    test("never refunds an authorized operation while settlement races with release", async () => {
+      await authorize();
+      const [first, second] = await lifecycleClients();
+      const start = deferred();
+      const settlement = start.promise.then(() =>
+        first.recordProviderOutcome({ ...operationIdentity, ...success }),
+      );
+      const cancel = start.promise.then(() => second.releaseUndispatchedReservation({
+        ...operationIdentity, reason: "cancelled_before_authorization",
+      }));
+      start.resolve();
+      const [outcome, cancellation] = await Promise.all([settlement, cancel]);
+      expect(outcome.status).toBe("recorded");
+      expect(cancellation).toEqual(rejection("not_reserved"));
+      expect((await row()).state).toBe("billable");
+    });
+
+    test("preserves all lifecycle states and exposure after restart without replay permission", async () => {
+      await authorize();
+      await reserve({ operationId: "uncertain" });
+      await authorize({ operationId: "uncertain" });
+      await record({ operationId: "uncertain", ...ambiguous });
+      await reserve({ operationId: "billable" });
+      await authorize({ operationId: "billable" });
+      await record({ operationId: "billable" });
+      await reserve({ operationId: "released" });
+      await release({ operationId: "released" });
+      const before = await read("SELECT * FROM serpapi_usage_operations ORDER BY id");
+      await ledger.closeLedgerDb();
+      await ledger.initLedgerDb();
+      expect(await read("SELECT * FROM serpapi_usage_operations ORDER BY id")).toEqual(before);
+      await expect(authorize()).resolves.toEqual(rejection("already_authorized"));
+      await expect(reserve({ operationId: "after-restart" }))
+        .resolves.toMatchObject({ exposure: 4, remainingCapacity: 196 });
+    });
+
+    test.each(methods.flatMap((method) =>
+      ["SQLITE_BUSY", "SQLITE_LOCKED"].map((code) => [method, code]),
+    ))("%s propagates %s at COMMIT without success or callback replay", async (method, code) => {
+      const invoke = await prepareMutation(method);
+      const before = await row();
+      const originalRun = sqlite3.Database.prototype.run;
+      const failure = Object.assign(new Error("Injected commit contention"), { code });
+      let updates = 0;
+      const statements = jest.spyOn(sqlite3.Database.prototype, "run")
+        .mockImplementation(function (statement, parameters, finish) {
+          if (statement.includes("UPDATE serpapi_usage_operations")) updates += 1;
+          if (statement === "COMMIT") {
+            finish.call(this, failure);
+            return this;
+          }
+          return originalRun.call(this, statement, parameters, finish);
+        });
+      await expect(invoke()).rejects.toMatchObject({ code, category: "contention", cause: failure });
+      expect(updates).toBe(1);
+      statements.mockRestore();
+      expect(await row()).toEqual(before);
+      await expect(invoke()).resolves.toMatchObject({ status: method === "authorizeDispatch" ? "authorized"
+        : method === "recordProviderOutcome" ? "recorded" : "released" });
+    });
+
+    test.each(methods)("%s rolls back an actual UPDATE followed by a driver failure", async (method) => {
+      const invoke = await prepareMutation(method);
+      const before = await row();
+      const originalRun = sqlite3.Database.prototype.run;
+      const failure = Object.assign(new Error("Injected after update"), { code: "SQLITE_IOERR" });
+      let updates = 0;
+      const statements = jest.spyOn(sqlite3.Database.prototype, "run")
+        .mockImplementation(function (statement, parameters, finish) {
+          if (statement.includes("UPDATE serpapi_usage_operations")) {
+            updates += 1;
+            return originalRun.call(this, statement, parameters, function (error) {
+              finish.call(this, error || failure);
+            });
+          }
+          return originalRun.call(this, statement, parameters, finish);
+        });
+      await expect(invoke()).rejects.toBe(failure);
+      expect(updates).toBe(1);
+      statements.mockRestore();
+      expect(await row()).toEqual(before);
+      await expect(invoke()).resolves.toHaveProperty("status", method === "authorizeDispatch" ? "authorized"
+        : method === "recordProviderOutcome" ? "recorded" : "released");
+    });
+
+    test.each(methods)("%s requires exactly one changed row", async (method) => {
+      const invoke = await prepareMutation(method);
+      const before = await row();
+      const originalRun = sqlite3.Database.prototype.run;
+      const statements = jest.spyOn(sqlite3.Database.prototype, "run")
+        .mockImplementation(function (statement, parameters, finish) {
+          if (statement.includes("UPDATE serpapi_usage_operations")) {
+            return originalRun.call(this, statement, parameters, function (error) {
+              finish.call({ changes: 0 }, error);
+            });
+          }
+          return originalRun.call(this, statement, parameters, finish);
+        });
+      await expect(invoke()).rejects.toThrow("exactly one operation");
+      statements.mockRestore();
+      expect(await row()).toEqual(before);
+    });
+
+    test("reads authorization time only after the actual write lock is acquired", async () => {
+      await applicationRun("BEGIN IMMEDIATE");
+      const attempted = deferred();
+      const originalRun = sqlite3.Database.prototype.run;
+      jest.spyOn(sqlite3.Database.prototype, "run").mockImplementation(function (statement, parameters, finish) {
+        const result = originalRun.call(this, statement, parameters, finish);
+        if (statement === "BEGIN IMMEDIATE") attempted.resolve();
+        return result;
+      });
+      const clock = sqlite3.Database.prototype.get;
+      clock.mockClear();
+      const pending = authorize();
+      try {
+        await expectStarted(attempted, pending);
+        expect(clock).not.toHaveBeenCalled();
+        now = 1010;
+      } finally {
+        await applicationRun("ROLLBACK");
+      }
+      await expect(pending).resolves.toMatchObject({ dispatchAuthorizedAt: 1010, dispatchAllowed: true });
+    });
+
+    test("propagates actual authorization lock contention without entering the callback", async () => {
+      await applicationRun("BEGIN IMMEDIATE");
+      const attempted = deferred();
+      const originalRun = sqlite3.Database.prototype.run;
+      let begins = 0;
+      jest.spyOn(sqlite3.Database.prototype, "run").mockImplementation(function (statement, parameters, finish) {
+        const result = originalRun.call(this, statement, parameters, finish);
+        if (statement === "BEGIN IMMEDIATE") {
+          begins += 1;
+          attempted.resolve();
+        }
+        return result;
+      });
+      const clock = sqlite3.Database.prototype.get;
+      clock.mockClear();
+      const pending = authorize();
+      const rejected = expect(pending).rejects.toMatchObject({ code: "SQLITE_BUSY", category: "contention" });
+      try {
+        await expectStarted(attempted, pending);
+        await rejected;
+        expect(begins).toBe(1);
+        expect(clock).not.toHaveBeenCalled();
+      } finally {
+        await applicationRun("ROLLBACK");
+      }
+      expect((await row()).state).toBe("reserved");
+      await expect(authorize()).resolves.toMatchObject({ dispatchAllowed: true });
+    }, 15000);
+  });
 });
