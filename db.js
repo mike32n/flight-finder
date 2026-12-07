@@ -5,6 +5,15 @@ const initializePlanPolicies = require("./db/initializePlanPolicies");
 const migrateUserAccess = require("./db/migrateUserAccess");
 
 let db;
+let resolvedDatabasePath;
+
+function getDatabasePath() {
+  if (resolvedDatabasePath) return resolvedDatabasePath;
+
+  const dbPath = process.env.DB_PATH || "./database.sqlite";
+
+  return dbPath === ":memory:" ? dbPath : path.resolve(dbPath);
+}
 
 function getDb() {
   if (!db) {
@@ -12,6 +21,8 @@ function getDb() {
 
     console.log("DB file:", path.resolve(dbPath));
 
+    resolvedDatabasePath =
+      dbPath === ":memory:" ? dbPath : path.resolve(dbPath);
     db = new sqlite3.Database(dbPath);
     db.configure("busyTimeout", 5000);
     db.run("PRAGMA journal_mode = WAL");
@@ -100,12 +111,14 @@ function closeDb() {
       }
 
       db = null;
+      resolvedDatabasePath = undefined;
       resolve();
     });
   });
 }
 
 module.exports = {
+  getDatabasePath,
   getDb,
   closeDb,
   initDb,
