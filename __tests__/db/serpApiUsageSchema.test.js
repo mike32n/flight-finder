@@ -28,6 +28,35 @@ const operation = {
   provider_status: null,
   outcome_classification: null,
 };
+const snapshotStart = {
+  event_id: "snapshot-event-start",
+  observation_id: "snapshot-observation-1",
+  account_scope: "test-account",
+  status: "in_progress",
+  request_started_at_ms: 1000,
+  response_received_at_ms: null,
+  completed_at_ms: null,
+  account_id: null,
+  plan_searches_left: null,
+  total_searches_left: null,
+  this_month_usage: null,
+  this_hour_searches: null,
+  last_hour_searches: null,
+  account_rate_limit_per_hour: null,
+  plan_renewal_date: null,
+  error_class: null,
+};
+const snapshotIntegerColumns = [
+  "request_started_at_ms",
+  "response_received_at_ms",
+  "completed_at_ms",
+  "plan_searches_left",
+  "total_searches_left",
+  "this_month_usage",
+  "this_hour_searches",
+  "last_hour_searches",
+  "account_rate_limit_per_hour",
+];
 
 function insert(table, record) {
   const columns = Object.keys(record);
@@ -40,13 +69,42 @@ function insert(table, record) {
   );
 }
 
+function snapshotTerminal(status = "complete", overrides = {}) {
+  const errorClassByStatus = {
+    incomplete: "incomplete_response",
+    malformed: "malformed_response",
+    failed: "http_error",
+  };
+  const event = {
+    ...snapshotStart,
+    event_id: "snapshot-event-terminal",
+    status,
+    response_received_at_ms: 1010,
+    completed_at_ms: 1020,
+    error_class: errorClassByStatus[status] || null,
+    ...(status === "complete"
+      ? { total_searches_left: 500, this_month_usage: 250 }
+      : {}),
+    ...overrides,
+  };
+  return event;
+}
+
+function insertSnapshotStart(overrides = {}) {
+  return insert("serpapi_account_snapshots", { ...snapshotStart, ...overrides });
+}
+
+function insertSnapshotTerminal(status = "complete", overrides = {}) {
+  return insert("serpapi_account_snapshots", snapshotTerminal(status, overrides));
+}
+
 function read(sql, parameters = []) {
   return ledger.runLedgerTransaction((transaction) => transaction.all(sql, parameters));
 }
 
-function applicationRows(sql) {
+function applicationRows(sql, parameters = []) {
   return new Promise((resolve, reject) => {
-    getDb().all(sql, (error, rows) => {
+    getDb().all(sql, parameters, (error, rows) => {
       if (error) return reject(error);
       resolve(rows);
     });
@@ -100,15 +158,20 @@ describe("SerpAPI usage schema", () => {
     await ledger.closeLedgerDb();
     await expect(initializeSerpApiUsage()).rejects.toThrow("not ready");
     expect(await applicationRows(
-      "SELECT name FROM sqlite_master WHERE name LIKE 'serpapi_usage_%'",
+      `SELECT name FROM sqlite_master
+       WHERE name IN (?, ?, ?)`,
+      ["serpapi_usage_periods", "serpapi_usage_operations", "serpapi_account_snapshots"],
     )).toEqual([]);
   });
 
-  test("creates exactly two tables, expected columns and all required indexes", async () => {
+  test("creates all three tables, expected columns, indexes, and triggers", async () => {
     await initializeSerpApiUsage();
     expect(await read(
-      "SELECT name FROM sqlite_master WHERE type = 'table' AND name LIKE 'serpapi_usage_%' ORDER BY name",
+      `SELECT name FROM sqlite_master
+       WHERE type = 'table' AND name IN (?, ?, ?) ORDER BY name`,
+      ["serpapi_usage_periods", "serpapi_usage_operations", "serpapi_account_snapshots"],
     )).toEqual([
+      { name: "serpapi_account_snapshots" },
       { name: "serpapi_usage_operations" },
       { name: "serpapi_usage_periods" },
     ]);
@@ -130,8 +193,37 @@ describe("SerpAPI usage schema", () => {
       );
     }
 
+    const snapshotColumns = await read(
+      'SELECT name, type, "notnull" AS required, pk FROM pragma_table_info(?) ORDER BY cid',
+      ["serpapi_account_snapshots"],
+    );
+    expect(snapshotColumns.map(({ name }) => name)).toEqual([
+      "sequence", ...Object.keys(snapshotStart),
+    ]);
+    expect(snapshotColumns[0]).toEqual({
+      name: "sequence", type: "INTEGER", required: 0, pk: 1,
+    });
+    expect(snapshotColumns.slice(1).map(({ type }) => type)).toEqual(
+      Object.keys(snapshotStart).map((name) =>
+        name.endsWith("_at_ms") ||
+        [
+          "plan_searches_left",
+          "total_searches_left",
+          "this_month_usage",
+          "this_hour_searches",
+          "last_hour_searches",
+          "account_rate_limit_per_hour",
+        ].includes(name)
+          ? "INTEGER"
+          : "TEXT"),
+    );
+
     const indexes = [];
-    for (const table of ["serpapi_usage_periods", "serpapi_usage_operations"]) {
+    for (const table of [
+      "serpapi_usage_periods",
+      "serpapi_usage_operations",
+      "serpapi_account_snapshots",
+    ]) {
       const rows = await read(
         'SELECT name, "unique" AS is_unique, partial FROM pragma_index_list(?) WHERE origin = ?',
         [table, "c"],
@@ -146,8 +238,24 @@ describe("SerpAPI usage schema", () => {
       { name: "serpapi_usage_operations_period_state", is_unique: 0, partial: 0, columns: ["period_id", "state"] },
       { name: "serpapi_usage_operations_reserved_expiry", is_unique: 0, partial: 1, columns: ["reservation_expires_at"] },
       { name: "serpapi_usage_operations_provider_search", is_unique: 0, partial: 1, columns: ["provider_search_id"] },
+      { name: "serpapi_account_snapshots_observation_start", is_unique: 1, partial: 1, columns: ["observation_id"] },
+      { name: "serpapi_account_snapshots_observation_terminal", is_unique: 1, partial: 1, columns: ["observation_id"] },
+      { name: "serpapi_account_snapshots_latest_complete", is_unique: 0, partial: 1, columns: ["account_scope", "response_received_at_ms", "sequence"] },
+      { name: "serpapi_account_snapshots_account_history", is_unique: 0, partial: 0, columns: ["account_scope", "sequence"] },
     ]));
-    expect(indexes).toHaveLength(4);
+    expect(indexes).toHaveLength(8);
+
+    expect(await read(
+      `SELECT name FROM sqlite_master
+       WHERE type = 'trigger' AND tbl_name IN (?, ?, ?) ORDER BY name`,
+      ["serpapi_usage_periods", "serpapi_usage_operations", "serpapi_account_snapshots"],
+    )).toEqual([
+      { name: "serpapi_account_snapshots_no_delete" },
+      { name: "serpapi_account_snapshots_no_update" },
+      { name: "serpapi_account_snapshots_schema_v1" },
+      { name: "serpapi_account_snapshots_start_once" },
+      { name: "serpapi_account_snapshots_terminal_requires_start" },
+    ]);
   });
 
   test("is idempotent, creates no periods and preserves application data", async () => {
@@ -162,10 +270,15 @@ describe("SerpAPI usage schema", () => {
     expect(await read("SELECT * FROM sqlite_master ORDER BY name")).toEqual(schema);
     expect(await read("SELECT * FROM serpapi_usage_periods")).toEqual([]);
     expect(await read("SELECT * FROM serpapi_usage_operations")).toEqual([]);
+    expect(await read("SELECT * FROM serpapi_account_snapshots")).toEqual([]);
     expect(await Promise.all([
       applicationRows("SELECT * FROM destinations ORDER BY id"),
       applicationRows("SELECT * FROM plan_policies ORDER BY plan"),
-      applicationRows("SELECT sql FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'serpapi_usage_%' ORDER BY name"),
+      applicationRows(`SELECT sql FROM sqlite_master
+        WHERE type = 'table'
+          AND name NOT LIKE 'serpapi_usage_%'
+          AND name != 'serpapi_account_snapshots'
+        ORDER BY name`),
     ])).toEqual(before);
   });
 
@@ -175,6 +288,291 @@ describe("SerpAPI usage schema", () => {
     await initializeSerpApiUsage();
     expect(await read("SELECT * FROM serpapi_usage_periods")).toEqual([period]);
     expect(await read("SELECT * FROM serpapi_usage_operations")).toEqual([operation]);
+  });
+
+  test.each(["complete", "incomplete", "malformed", "failed"])(
+    "accepts a valid %s observation lifecycle",
+    async (status) => {
+      await initializeSerpApiUsage();
+      await insertSnapshotStart();
+      await insertSnapshotTerminal(status);
+      expect(await read(
+        "SELECT status FROM serpapi_account_snapshots ORDER BY sequence",
+      )).toEqual([{ status: "in_progress" }, { status }]);
+    },
+  );
+
+  test("accepts failed events with or without a response timestamp", async () => {
+    await initializeSerpApiUsage();
+    await insertSnapshotStart();
+    await insertSnapshotTerminal("failed", {
+      response_received_at_ms: null,
+      completed_at_ms: 1020,
+    });
+    await insertSnapshotStart({
+      event_id: "snapshot-event-start-2",
+      observation_id: "snapshot-observation-2",
+    });
+    await insertSnapshotTerminal("failed", {
+      event_id: "snapshot-event-terminal-2",
+      observation_id: "snapshot-observation-2",
+      response_received_at_ms: 1010,
+    });
+    expect(await read(
+      "SELECT response_received_at_ms FROM serpapi_account_snapshots WHERE status = 'failed' ORDER BY sequence",
+    )).toEqual([
+      { response_received_at_ms: null },
+      { response_received_at_ms: 1010 },
+    ]);
+  });
+
+  test("allows separate observations for one scope and enforces global observation identity", async () => {
+    await initializeSerpApiUsage();
+    await insertSnapshotStart();
+    await insertSnapshotStart({
+      event_id: "snapshot-event-start-2",
+      observation_id: "snapshot-observation-2",
+    });
+    await expect(insertSnapshotStart({
+      event_id: "snapshot-event-start-other-scope",
+      account_scope: "other-account",
+    })).rejects.toMatchObject({ code: "SQLITE_CONSTRAINT" });
+    expect(await read(
+      "SELECT observation_id FROM serpapi_account_snapshots ORDER BY sequence",
+    )).toEqual([
+      { observation_id: "snapshot-observation-1" },
+      { observation_id: "snapshot-observation-2" },
+    ]);
+  });
+
+  test("enforces event ID uniqueness independently of observation identity", async () => {
+    await initializeSerpApiUsage();
+    await insertSnapshotStart();
+    await expect(insertSnapshotStart({
+      observation_id: "snapshot-observation-2",
+    })).rejects.toMatchObject({ code: "SQLITE_CONSTRAINT" });
+  });
+
+  test.each([
+    ["duplicate start", async () => {
+      await insertSnapshotStart();
+      await insertSnapshotStart({ event_id: "snapshot-event-start-2" });
+    }],
+    ["start after terminal", async () => {
+      await insertSnapshotStart();
+      await insertSnapshotTerminal();
+      await insertSnapshotStart({ event_id: "snapshot-event-start-2" });
+    }],
+    ["terminal without start", async () => {
+      await insertSnapshotTerminal();
+    }],
+    ["terminal with a mismatched scope", async () => {
+      await insertSnapshotStart();
+      await insertSnapshotTerminal("complete", { account_scope: "other-account" });
+    }],
+    ["terminal with a mismatched start timestamp", async () => {
+      await insertSnapshotStart();
+      await insertSnapshotTerminal("complete", { request_started_at_ms: 1001 });
+    }],
+    ["duplicate terminal", async () => {
+      await insertSnapshotStart();
+      await insertSnapshotTerminal();
+      await insertSnapshotTerminal("failed", { event_id: "snapshot-event-terminal-2" });
+    }],
+  ])("rejects %s lifecycle events", async (_description, action) => {
+    await initializeSerpApiUsage();
+    await expect(action())
+      .rejects.toMatchObject({ code: "SQLITE_CONSTRAINT" });
+  });
+
+  test.each(["UPDATE", "DELETE"])("rejects %s of snapshot events", async (verb) => {
+    await initializeSerpApiUsage();
+    await insertSnapshotStart();
+    const statement = verb === "UPDATE"
+      ? "UPDATE serpapi_account_snapshots SET account_scope = 'changed'"
+      : "DELETE FROM serpapi_account_snapshots";
+    await expect(ledger.runLedgerTransaction((sql) => sql.run(statement)))
+      .rejects.toMatchObject({ code: "SQLITE_CONSTRAINT" });
+    expect(await read("SELECT event_id FROM serpapi_account_snapshots"))
+      .toEqual([{ event_id: snapshotStart.event_id }]);
+  });
+
+  test.each(["event_id", "observation_id", "account_scope"].flatMap((column) =>
+    [null, "", " \t\r\n\v\f "].map((value) => [column, value]),
+  ))("rejects blank snapshot %s values (%p)", async (column, value) => {
+    await initializeSerpApiUsage();
+    await expect(insertSnapshotStart({ [column]: value }))
+      .rejects.toMatchObject({ code: "SQLITE_CONSTRAINT" });
+  });
+
+  test.each([null, "unknown"])("rejects invalid snapshot status %p", async (status) => {
+    await initializeSerpApiUsage();
+    await expect(insert("serpapi_account_snapshots", {
+      ...snapshotStart,
+      event_id: "invalid-status-event",
+      observation_id: "invalid-status-observation",
+      status,
+    })).rejects.toMatchObject({ code: "SQLITE_CONSTRAINT" });
+  });
+
+  test.each([
+    ["account_id", "unexpected"],
+    ["plan_searches_left", 1],
+    ["total_searches_left", 1],
+    ["this_month_usage", 1],
+    ["this_hour_searches", 1],
+    ["last_hour_searches", 1],
+    ["account_rate_limit_per_hour", 1],
+    ["plan_renewal_date", "unexpected"],
+    ["error_class", "unexpected_error"],
+  ])("rejects in-progress observations containing %s", async (column, value) => {
+    await initializeSerpApiUsage();
+    await expect(insertSnapshotStart({
+      [column]: value,
+      event_id: `invalid-in-progress-${column}`,
+      observation_id: `invalid-in-progress-${column}`,
+    })).rejects.toMatchObject({ code: "SQLITE_CONSTRAINT" });
+  });
+
+  test.each(snapshotIntegerColumns.flatMap((column) =>
+    [-1, 1.5, "not-an-integer", Number.MAX_SAFE_INTEGER + 1]
+      .map((value) => [column, value]),
+  ))("rejects invalid snapshot integer %s = %p", async (column, value) => {
+    await initializeSerpApiUsage();
+    const complete = snapshotTerminal("complete", { [column]: value });
+    if (column === "request_started_at_ms") {
+      await expect(insert("serpapi_account_snapshots", {
+        ...snapshotStart,
+        event_id: "invalid-snapshot-event",
+        observation_id: "invalid-snapshot-observation",
+        [column]: value,
+      }))
+        .rejects.toMatchObject({ code: "SQLITE_CONSTRAINT" });
+    } else {
+      await insertSnapshotStart();
+      await expect(insert("serpapi_account_snapshots", complete))
+        .rejects.toMatchObject({ code: "SQLITE_CONSTRAINT" });
+    }
+  });
+
+  test("accepts zero and the maximum safe integer for timestamp and metric values", async () => {
+    await initializeSerpApiUsage();
+    await insertSnapshotStart({ request_started_at_ms: 0 });
+    await insertSnapshotTerminal("complete", {
+      request_started_at_ms: 0,
+      response_received_at_ms: 0,
+      completed_at_ms: 0,
+      total_searches_left: Number.MAX_SAFE_INTEGER,
+      this_month_usage: 0,
+    });
+    expect(await read("SELECT status FROM serpapi_account_snapshots ORDER BY sequence"))
+      .toEqual([{ status: "in_progress" }, { status: "complete" }]);
+  });
+
+  test.each([
+    ["response before request", { response_received_at_ms: 999 }],
+    ["completion before response", { completed_at_ms: 1009 }],
+    ["missing completion time", { completed_at_ms: null }],
+    ["missing response time", { response_received_at_ms: null }],
+  ])("rejects invalid snapshot timestamp ordering: %s", async (_description, overrides) => {
+    await initializeSerpApiUsage();
+    await insertSnapshotStart();
+    await expect(insertSnapshotTerminal("complete", overrides))
+      .rejects.toMatchObject({ code: "SQLITE_CONSTRAINT" });
+  });
+
+  test.each(["incomplete", "malformed"])(
+    "requires a response timestamp for %s observations",
+    async (status) => {
+      await initializeSerpApiUsage();
+      await insertSnapshotStart();
+      await expect(insertSnapshotTerminal(status, { response_received_at_ms: null }))
+        .rejects.toMatchObject({ code: "SQLITE_CONSTRAINT" });
+    },
+  );
+
+  test("requires in-progress observations to have no response or completion time", async () => {
+    await initializeSerpApiUsage();
+    for (const overrides of [
+      { response_received_at_ms: 1010 },
+      { completed_at_ms: 1020 },
+    ]) {
+      await expect(insertSnapshotStart({
+        ...overrides,
+        event_id: `invalid-${Object.keys(overrides)[0]}`,
+        observation_id: `invalid-${Object.keys(overrides)[0]}`,
+      })).rejects.toMatchObject({ code: "SQLITE_CONSTRAINT" });
+    }
+  });
+
+  test.each(["total_searches_left", "this_month_usage"])(
+    "requires complete observations to include %s",
+    async (column) => {
+      await initializeSerpApiUsage();
+      await insertSnapshotStart();
+      await expect(insertSnapshotTerminal("complete", { [column]: null }))
+        .rejects.toMatchObject({ code: "SQLITE_CONSTRAINT" });
+    },
+  );
+
+  test.each(["incomplete", "malformed", "failed"].flatMap((status) =>
+    [
+      "account_id",
+      "plan_searches_left",
+      "total_searches_left",
+      "this_month_usage",
+      "this_hour_searches",
+      "last_hour_searches",
+      "account_rate_limit_per_hour",
+      "plan_renewal_date",
+    ].map((column) => [status, column]),
+  ))("rejects %s observations containing %s", async (status, column) => {
+    await initializeSerpApiUsage();
+    await insertSnapshotStart();
+    await expect(insertSnapshotTerminal(status, {
+      [column]: column.endsWith("_left") || column.endsWith("_usage") ||
+        column.endsWith("_searches") || column === "account_rate_limit_per_hour"
+        ? 1
+        : "unexpected",
+    })).rejects.toMatchObject({ code: "SQLITE_CONSTRAINT" });
+  });
+
+  test.each([
+    ["in_progress", "unexpected_error"],
+    ["complete", "unexpected_error"],
+    ["incomplete", "http_error"],
+    ["malformed", "http_error"],
+    ["failed", "incomplete_response"],
+    ["failed", "malformed_response"],
+    ["failed", "unknown_error"],
+  ])("rejects invalid %s error classification %s", async (status, errorClass) => {
+    await initializeSerpApiUsage();
+    await insertSnapshotStart();
+    const event = status === "in_progress"
+      ? {
+          ...snapshotStart,
+          event_id: "snapshot-event-invalid",
+          observation_id: "snapshot-observation-invalid",
+          error_class: errorClass,
+        }
+      : snapshotTerminal(status, { error_class: errorClass });
+    await expect(insert("serpapi_account_snapshots", event))
+      .rejects.toMatchObject({ code: "SQLITE_CONSTRAINT" });
+  });
+
+  test.each([
+    ["failed", "missing_credentials"],
+    ["failed", "http_error"],
+    ["failed", "timeout"],
+    ["failed", "network_error"],
+    ["failed", "unexpected_error"],
+  ])("accepts allowlisted failure classification %s/%s", async (status, errorClass) => {
+    await initializeSerpApiUsage();
+    await insertSnapshotStart();
+    await insertSnapshotTerminal(status, { error_class: errorClass });
+    expect(await read("SELECT error_class FROM serpapi_account_snapshots WHERE status = ?", [
+      status,
+    ])).toEqual([{ error_class: errorClass }]);
   });
 
   test("serializes concurrent initializers on independent connections to the same file", async () => {
@@ -413,4 +811,36 @@ describe("SerpAPI usage schema", () => {
       expect(await read("SELECT * FROM sqlite_master ORDER BY name")).toEqual(before);
     },
   );
+
+  test.each([
+    ["missing snapshot table", async (sql) => {
+      await sql.run("DROP TABLE serpapi_account_snapshots");
+    }],
+    ["missing snapshot index", async (sql) => {
+      await sql.run("DROP INDEX serpapi_account_snapshots_latest_complete");
+    }],
+    ["missing snapshot trigger", async (sql) => {
+      await sql.run("DROP TRIGGER serpapi_account_snapshots_start_once");
+    }],
+    ["altered snapshot table", async (sql) => {
+      await sql.run("ALTER TABLE serpapi_account_snapshots ADD COLUMN unexpected TEXT");
+    }],
+    ["altered snapshot index", async (sql) => {
+      await sql.run("DROP INDEX serpapi_account_snapshots_latest_complete");
+      await sql.run(`CREATE INDEX serpapi_account_snapshots_latest_complete
+        ON serpapi_account_snapshots (event_id)`);
+    }],
+    ["altered snapshot trigger", async (sql) => {
+      await sql.run("DROP TRIGGER serpapi_account_snapshots_start_once");
+      await sql.run(`CREATE TRIGGER serpapi_account_snapshots_start_once
+        BEFORE INSERT ON serpapi_account_snapshots BEGIN SELECT 1; END`);
+    }],
+  ])("rejects %s schema drift without repairing it", async (_description, drift) => {
+    await initializeSerpApiUsage();
+    await ledger.runLedgerTransaction(drift);
+    const before = await read("SELECT * FROM sqlite_master ORDER BY name");
+    await expect(initializeSerpApiUsage())
+      .rejects.toThrow("Incompatible SerpAPI usage schema");
+    expect(await read("SELECT * FROM sqlite_master ORDER BY name")).toEqual(before);
+  });
 });
