@@ -3,8 +3,44 @@ const { AsyncLocalStorage } = require("node:async_hooks");
 const { getDatabasePath } = require("../db");
 
 const BUSY_TIMEOUT_MS = 5000;
+const SAFE_SQLITE_ERROR_CODES = new Set([
+  "SQLITE_ABORT",
+  "SQLITE_AUTH",
+  "SQLITE_BUSY",
+  "SQLITE_CANTOPEN",
+  "SQLITE_CONSTRAINT",
+  "SQLITE_CORRUPT",
+  "SQLITE_DONE",
+  "SQLITE_EMPTY",
+  "SQLITE_ERROR",
+  "SQLITE_FULL",
+  "SQLITE_INTERRUPT",
+  "SQLITE_IOERR",
+  "SQLITE_LOCKED",
+  "SQLITE_MISMATCH",
+  "SQLITE_MISUSE",
+  "SQLITE_NOMEM",
+  "SQLITE_NOTADB",
+  "SQLITE_PERM",
+  "SQLITE_PROTOCOL",
+  "SQLITE_RANGE",
+  "SQLITE_READONLY",
+  "SQLITE_ROW",
+  "SQLITE_SCHEMA",
+  "SQLITE_TOOBIG",
+]);
 const transactionContext = new AsyncLocalStorage();
 let session;
+
+function safeSQLiteErrorCode(error) {
+  if (typeof error?.code !== "string") return "UNKNOWN";
+
+  for (const code of SAFE_SQLITE_ERROR_CODES) {
+    if (error.code === code || error.code.startsWith(`${code}_`)) return code;
+  }
+
+  return "UNKNOWN";
+}
 
 function databaseError(error, stage) {
   if (error.code !== "SQLITE_BUSY" && error.code !== "SQLITE_LOCKED") {
@@ -48,20 +84,25 @@ function closeConnection(current) {
   return current.connectionClose;
 }
 
-async function initialize(current) {
+async function initialize(current, options) {
   try {
-    const filename = getDatabasePath();
+    const filename = options.filename === undefined
+      ? getDatabasePath()
+      : options.filename;
 
     if (filename === ":memory:") {
       throw new Error("The ledger requires a shared on-disk SQLite database.");
     }
 
     await new Promise((resolve, reject) => {
-      const connection = new sqlite3.Database(filename, (error) => {
+      const callback = (error) => {
         if (error) return reject(error);
         current.connection = connection;
         resolve();
-      });
+      };
+      const connection = options.openExisting === true
+        ? new sqlite3.Database(filename, sqlite3.OPEN_READWRITE, callback)
+        : new sqlite3.Database(filename, callback);
     });
 
     const connection = current.connection;
@@ -94,7 +135,10 @@ async function initialize(current) {
         await closeConnection(current);
       } catch (closeError) {
         error.closeError = closeError;
-        console.error("Ledger initialization cleanup failed:", closeError.message);
+        console.error(
+          "Ledger initialization cleanup failed:",
+          safeSQLiteErrorCode(closeError),
+        );
       }
     }
 
@@ -102,7 +146,7 @@ async function initialize(current) {
   }
 }
 
-function initLedgerDb() {
+function initLedgerDb(options = {}) {
   if (session && session.phase !== "closed") {
     if (session.phase === "closing") {
       return Promise.reject(new Error("Ledger database is closing."));
@@ -118,7 +162,7 @@ function initLedgerDb() {
     failure: null,
   };
   session = current;
-  current.initialization = initialize(current);
+  current.initialization = initialize(current, options);
   return current.initialization;
 }
 
@@ -205,7 +249,10 @@ async function executeTransaction(current, callback) {
       if (error instanceof Error && Object.isExtensible(error)) {
         error.rollbackError = rollbackError;
       }
-      console.error("Ledger transaction rollback failed:", rollbackError.message);
+      console.error(
+        "Ledger transaction rollback failed:",
+        safeSQLiteErrorCode(rollbackError),
+      );
     }
 
     throw error;

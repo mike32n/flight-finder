@@ -103,6 +103,36 @@ npm run admin:grant -- user@example.com
 
 Admin access is independent of the user's plan and does not change it.
 
+## SerpAPI Account Snapshot Collection
+
+Run the manual account snapshot command from the repository root:
+
+```bash
+node scripts/collectSerpApiAccountSnapshot.js
+```
+
+Dotenv loading and relative `DB_PATH` resolution depend on the working directory. `DB_PATH` defaults to `./database.sqlite`; relative paths resolve from the current working directory. Verify the resolved path without opening the database:
+
+```bash
+node -p "require('./db').getDatabasePath()"
+```
+
+The target must be the intended, existing application database. Take a consistent backup before the first run. If SQLite WAL mode is active, use a SQLite-aware backup or stop all writers and capture a consistent database/WAL/SHM set; do not copy only the main database file while writers are active.
+
+Set `SERPAPI_PRIVATE_KEY` for the Account API; it is separate from the flight-search `SERPAPI_KEY`. Set `SERPAPI_ACCOUNT_SCOPE` to a stable, non-secret account label. Only one manual invocation per account scope may run at a time; this is an operational rule, not an enforced lock.
+
+Exit codes are `0` for a complete observation recorded, `1` for an initialization, collection/persistence, or cleanup failure (persistence may be uncertain), and `2` when an incomplete, malformed, or failed observation was recorded. After execution, verify the newest observations for the configured account scope in the intended database, for example with a read-only SQLite connection and a bound account-scope parameter:
+
+```sql
+SELECT observation_id, status, error_class, request_started_at_ms, completed_at_ms
+FROM serpapi_account_snapshots
+WHERE account_scope = ?
+ORDER BY sequence DESC
+LIMIT 10;
+```
+
+Investigate unresolved `in_progress` observations before rerunning. The command does not retry or recover observations automatically.
+
 ## Testing
 
 Unit/integration tests:

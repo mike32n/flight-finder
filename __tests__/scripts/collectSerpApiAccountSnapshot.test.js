@@ -1,5 +1,6 @@
 const fs = require("node:fs");
 const vm = require("node:vm");
+const os = require("node:os");
 const path = require("node:path");
 const {
   runCollectionCommand,
@@ -64,10 +65,18 @@ function createDependencies(overrides = {}) {
   return { dependencies, calls, service };
 }
 
-function loadCliHarness({ outcome = recordedOutcome(), failures = {} } = {}) {
+function loadCliHarness({
+  outcome = recordedOutcome(),
+  failures = {},
+  databasePath = path.join(os.tmpdir(), "snapshot-cli.sqlite"),
+  stat = async () => ({ isFile: () => true }),
+  getDatabasePath = () => databasePath,
+} = {}) {
   const calls = [];
   const stdout = [];
   const stderr = [];
+  const statPaths = [];
+  const ledgerOpenOptions = [];
   const processStub = { exitCode: undefined };
   const event = {
     status: outcome.status,
@@ -82,8 +91,9 @@ function loadCliHarness({ outcome = recordedOutcome(), failures = {} } = {}) {
     finalizeAccountObservation: jest.fn(),
   };
   const ledger = {
-    initLedgerDb: async () => {
+    initLedgerDb: async (options) => {
       calls.push("ledger");
+      ledgerOpenOptions.push(options);
       if (failures.ledger) throw new Error("private ledger failure");
     },
     closeLedgerDb: async () => {
@@ -105,6 +115,19 @@ function loadCliHarness({ outcome = recordedOutcome(), failures = {} } = {}) {
   const stubs = {
     dotenv: {
       config: () => calls.push("dotenv"),
+    },
+    "node:fs/promises": {
+      stat: async (filename) => {
+        calls.push("stat");
+        statPaths.push(filename);
+        return stat(filename);
+      },
+    },
+    "../db": {
+      getDatabasePath: () => {
+        calls.push("database-path");
+        return getDatabasePath();
+      },
     },
     "../db/ledgerConnection": ledger,
     "../db/initializeSerpApiUsage": async () => {
@@ -167,6 +190,8 @@ function loadCliHarness({ outcome = recordedOutcome(), failures = {} } = {}) {
     process: processStub,
     stdout,
     stderr,
+    statPaths,
+    ledgerOpenOptions,
     service,
     snapshotModel,
     actualRequire,
@@ -326,6 +351,17 @@ describe("collectSerpApiAccountSnapshot CLI process behavior", () => {
 
     expect(harness.calls[0]).toBe("require:dotenv");
     expect(harness.calls[1]).toBe("dotenv");
+    expect(harness.calls.indexOf("database-path")).toBeLessThan(
+      harness.calls.indexOf("stat"),
+    );
+    expect(harness.calls.indexOf("stat")).toBeLessThan(
+      harness.calls.indexOf("ledger"),
+    );
+    expect(harness.statPaths).toEqual([path.join(os.tmpdir(), "snapshot-cli.sqlite")]);
+    expect(harness.ledgerOpenOptions).toEqual([{
+      filename: harness.statPaths[0],
+      openExisting: true,
+    }]);
     expect(harness.calls.indexOf("ledger")).toBeLessThan(harness.calls.indexOf("schema"));
     expect(harness.calls.indexOf("schema")).toBeLessThan(harness.calls.indexOf("client"));
     expect(harness.calls.indexOf("client")).toBeLessThan(harness.calls.indexOf("service"));
@@ -341,6 +377,166 @@ describe("collectSerpApiAccountSnapshot CLI process behavior", () => {
       observationId: "observation-1",
     });
     expect(harness.service.collectAccountSnapshot).toHaveBeenCalledTimes(1);
+  });
+
+  test.each([
+    ["missing target", "ENOENT"],
+    ["missing parent directory", "ENOENT"],
+    ["permission denied", "EACCES"],
+    ["operation not permitted", "EPERM"],
+  ])("rejects a %s preflight before opening the ledger", async (_label, code) => {
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), "snapshot-preflight-"));
+    const filename = code === "ENOENT" && _label === "missing parent directory"
+      ? path.join(directory, "missing-parent", "database.sqlite")
+      : path.join(directory, "missing.sqlite");
+    const error = Object.assign(new Error("private filesystem details"), { code });
+    const harness = loadCliHarness({
+      databasePath: filename,
+      stat: async () => { throw error; },
+    });
+
+    try {
+      await harness.cli.main();
+      expect(harness.process.exitCode).toBe(1);
+      expect(harness.stdout).toHaveLength(0);
+      expect(harness.stderr).toEqual([
+        code === "ENOENT"
+          ? "Snapshot database file or parent directory does not exist."
+          : "Snapshot database path could not be inspected.",
+      ]);
+      expect(harness.calls).not.toContain("ledger");
+      expect(harness.calls).not.toContain("schema");
+      expect(harness.calls).not.toContain("client");
+      expect(harness.calls).not.toContain("service");
+      expect(harness.calls).not.toContain("collect");
+      expect(harness.calls).not.toContain("close");
+      expect(fs.existsSync(filename)).toBe(false);
+    } finally {
+      fs.rmSync(directory, { recursive: true, force: true });
+    }
+  });
+
+  test("rejects a directory target", async () => {
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), "snapshot-nonfile-"));
+    const harness = loadCliHarness({
+      databasePath: directory,
+      stat: (filename) => fs.promises.stat(filename),
+    });
+
+    try {
+      await harness.cli.main();
+      expect(harness.process.exitCode).toBe(1);
+      expect(harness.stderr).toEqual([
+        "Snapshot database path is not a regular file.",
+      ]);
+      expect(harness.calls).not.toContain("ledger");
+      expect(harness.calls).not.toContain("schema");
+      expect(harness.calls).not.toContain("client");
+      expect(harness.calls).not.toContain("service");
+      expect(harness.calls).not.toContain("collect");
+    } finally {
+      fs.rmSync(directory, { recursive: true, force: true });
+    }
+  });
+
+  test("rejects other non-regular stat results", async () => {
+    const harness = loadCliHarness({
+      stat: async () => ({ isFile: () => false }),
+    });
+    await harness.cli.main();
+    expect(harness.process.exitCode).toBe(1);
+    expect(harness.stderr).toEqual([
+      "Snapshot database path is not a regular file.",
+    ]);
+    expect(harness.calls).not.toContain("ledger");
+    expect(harness.calls).not.toContain("schema");
+    expect(harness.calls).not.toContain("client");
+    expect(harness.calls).not.toContain("service");
+    expect(harness.calls).not.toContain("collect");
+  });
+
+  test("rejects an in-memory path without inspecting or opening it", async () => {
+    const harness = loadCliHarness({ databasePath: ":memory:" });
+    await harness.cli.main();
+    expect(harness.process.exitCode).toBe(1);
+    expect(harness.stderr).toEqual([
+      "Snapshot collection requires an existing on-disk database.",
+    ]);
+    expect(harness.calls).not.toContain("stat");
+    expect(harness.calls).not.toContain("ledger");
+  });
+
+  test("uses the application resolver once for relative and absolute DB_PATH values", async () => {
+    const db = require("../../db");
+    const originalPath = process.env.DB_PATH;
+    const paths = [
+      path.relative(process.cwd(), path.join(os.tmpdir(), "relative-snapshot.sqlite")),
+      path.join(os.tmpdir(), "absolute-snapshot.sqlite"),
+    ];
+
+    try {
+      for (const configuredPath of paths) {
+        process.env.DB_PATH = configuredPath;
+        const getDatabasePath = jest.fn(() => db.getDatabasePath());
+        const harness = loadCliHarness({ getDatabasePath });
+        await harness.cli.main();
+
+        const expectedPath = path.resolve(configuredPath);
+        expect(getDatabasePath).toHaveBeenCalledTimes(1);
+        expect(harness.statPaths).toEqual([expectedPath]);
+        expect(harness.ledgerOpenOptions).toEqual([{
+          filename: expectedPath,
+          openExisting: true,
+        }]);
+        expect(harness.process.exitCode).toBe(0);
+      }
+    } finally {
+      if (originalPath === undefined) delete process.env.DB_PATH;
+      else process.env.DB_PATH = originalPath;
+    }
+  });
+
+  test("accepts a symlink to a regular file and rejects a broken symlink where supported", async () => {
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), "snapshot-symlink-"));
+    const target = path.join(directory, "database.sqlite");
+    const link = path.join(directory, "database-link.sqlite");
+    const brokenLink = path.join(directory, "broken-link.sqlite");
+    fs.writeFileSync(target, "");
+
+    try {
+      fs.symlinkSync(target, link, "file");
+      fs.symlinkSync(path.join(directory, "missing.sqlite"), brokenLink, "file");
+    } catch (error) {
+      fs.rmSync(directory, { recursive: true, force: true });
+      if (["EACCES", "EPERM", "ENOTSUP"].includes(error.code)) return;
+      throw error;
+    }
+
+    try {
+      const accepted = loadCliHarness({
+        databasePath: link,
+        stat: (filename) => fs.promises.stat(filename),
+      });
+      await accepted.cli.main();
+      expect(accepted.process.exitCode).toBe(0);
+      expect(accepted.ledgerOpenOptions).toEqual([{
+        filename: link,
+        openExisting: true,
+      }]);
+
+      const rejected = loadCliHarness({
+        databasePath: brokenLink,
+        stat: (filename) => fs.promises.stat(filename),
+      });
+      await rejected.cli.main();
+      expect(rejected.process.exitCode).toBe(1);
+      expect(rejected.stderr).toEqual([
+        "Snapshot database file or parent directory does not exist.",
+      ]);
+      expect(rejected.calls).not.toContain("ledger");
+    } finally {
+      fs.rmSync(directory, { recursive: true, force: true });
+    }
   });
 
   test.each([

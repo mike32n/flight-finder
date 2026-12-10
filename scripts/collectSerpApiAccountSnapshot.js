@@ -59,6 +59,28 @@ function commandFailure(code) {
   return error;
 }
 
+async function verifyExistingDatabaseFile(filename, stat) {
+  if (filename === ":memory:") {
+    throw commandFailure("database_memory");
+  }
+
+  let information;
+  try {
+    information = await stat(filename);
+  } catch (error) {
+    throw commandFailure(
+      error?.code === "ENOENT" ? "database_missing" : "database_inspection_failed",
+    );
+  }
+
+  if (!information || typeof information.isFile !== "function") {
+    throw commandFailure("database_inspection_failed");
+  }
+  if (!information.isFile()) {
+    throw commandFailure("database_not_regular_file");
+  }
+}
+
 async function runCollectionCommand({
   initLedgerDb,
   initializeSerpApiUsage,
@@ -129,6 +151,18 @@ async function runCollectionCommand({
 }
 
 function safeFailureMessage(code) {
+  if (code === "database_memory") {
+    return "Snapshot collection requires an existing on-disk database.";
+  }
+  if (code === "database_missing") {
+    return "Snapshot database file or parent directory does not exist.";
+  }
+  if (code === "database_not_regular_file") {
+    return "Snapshot database path is not a regular file.";
+  }
+  if (code === "database_inspection_failed") {
+    return "Snapshot database path could not be inspected.";
+  }
   if (code === "operation_and_cleanup_failed") {
     return "Snapshot collection failed, and ledger cleanup also failed.";
   }
@@ -143,6 +177,11 @@ async function main() {
   try {
     require("dotenv").config();
 
+    const fs = require("node:fs/promises");
+    const { getDatabasePath } = require("../db");
+    const databasePath = getDatabasePath();
+    await verifyExistingDatabaseFile(databasePath, (filename) => fs.stat(filename));
+
     const { randomUUID } = require("node:crypto");
     const ledger = require("../db/ledgerConnection");
     const initializeSerpApiUsage = require("../db/initializeSerpApiUsage");
@@ -154,7 +193,10 @@ async function main() {
     } = require("../services/serpApiAccountSnapshotService");
 
     const outcome = await runCollectionCommand({
-      initLedgerDb: ledger.initLedgerDb,
+      initLedgerDb: () => ledger.initLedgerDb({
+        filename: databasePath,
+        openExisting: true,
+      }),
       initializeSerpApiUsage,
       createSerpApiAccountClient,
       snapshotModel,

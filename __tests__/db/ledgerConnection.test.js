@@ -355,7 +355,9 @@ describe("dedicated ledger connection", () => {
     sqlite3.Database.prototype.run.mockRestore();
 
     const failure = new Error("Original operation failure");
-    const rollbackFailure = new Error("Rollback failed");
+    const rollbackFailure = Object.assign(new Error("RAW ROLLBACK DETAILS"), {
+      code: "SQLITE_IOERR_READ",
+    });
     const diagnostic = jest.spyOn(console, "error").mockImplementation(() => {});
     jest.spyOn(sqlite3.Database.prototype, "run").mockImplementation(
       function (sql, parameters, callback) {
@@ -378,6 +380,9 @@ describe("dedicated ledger connection", () => {
     expect(failure.rollbackError).toBe(rollbackFailure);
     expect(diagnostic).toHaveBeenCalledWith(
       "Ledger transaction rollback failed:",
+      "SQLITE_IOERR",
+    );
+    expect(diagnostic.mock.calls.flat().join(" ")).not.toContain(
       rollbackFailure.message,
     );
     await expect(runLedgerTransaction(() => {})).rejects.toThrow("outcome is unsafe");
@@ -469,5 +474,79 @@ describe("dedicated ledger connection", () => {
     await expect(initLedgerDb()).rejects.toMatchObject({ code: "SQLITE_CANTOPEN" });
     await expect(runLedgerTransaction(() => {}))
       .rejects.toMatchObject({ code: "SQLITE_CANTOPEN" });
+  });
+
+  test("opens an existing database in explicit open-existing mode", async () => {
+    const filename = getDatabasePath();
+    await initLedgerDb({ filename, openExisting: true });
+
+    await expect(
+      runLedgerTransaction((sql) => sql.get("SELECT 1 AS ready")),
+    ).resolves.toEqual({ ready: 1 });
+    expect((await fs.stat(filename)).isFile()).toBe(true);
+  });
+
+  test("open-existing mode does not create a missing database", async () => {
+    const filename = path.join(directory, "must-not-be-created.sqlite");
+    await expect(
+      initLedgerDb({ filename, openExisting: true }),
+    ).rejects.toMatchObject({ code: "SQLITE_CANTOPEN" });
+    await expect(fs.stat(filename)).rejects.toMatchObject({ code: "ENOENT" });
+    await expect(runLedgerTransaction(() => {}))
+      .rejects.toMatchObject({ code: "SQLITE_CANTOPEN" });
+  });
+
+  test("default initialization still creates a missing database", async () => {
+    await closeDb();
+    const filename = path.join(directory, "default-create.sqlite");
+    process.env.DB_PATH = filename;
+
+    await expect(initLedgerDb()).resolves.toBeUndefined();
+    expect((await fs.stat(filename)).isFile()).toBe(true);
+  });
+
+  test("sanitizes initialization cleanup logging and retains the original error", async () => {
+    let isolatedLedger;
+    jest.isolateModules(() => {
+      isolatedLedger = require("../../db/ledgerConnection");
+    });
+
+    const originalClose = sqlite3.Database.prototype.close;
+    const originalGet = sqlite3.Database.prototype.get;
+    const closeError = Object.assign(new Error("RAW CLOSE DETAILS"), {
+      code: "SQLITE_PRIVATE_DETAIL",
+    });
+    const diagnostic = jest.spyOn(console, "error").mockImplementation(() => {});
+    jest.spyOn(sqlite3.Database.prototype, "get").mockImplementation(
+      function (sql, parameters, callback) {
+        if (sql === "PRAGMA foreign_keys") {
+          callback.call(this, null, { foreign_keys: 0 });
+          return this;
+        }
+        return originalGet.call(this, sql, parameters, callback);
+      },
+    );
+    jest.spyOn(sqlite3.Database.prototype, "close").mockImplementation(
+      function (callback) {
+        return originalClose.call(this, () => callback(closeError));
+      },
+    );
+
+    try {
+      const initialization = isolatedLedger.initLedgerDb();
+      await expect(initialization).rejects.toThrow("could not be verified");
+      const initializationError = await initialization.catch((error) => error);
+      expect(initializationError.closeError).toBe(closeError);
+      expect(diagnostic).toHaveBeenCalledWith(
+        "Ledger initialization cleanup failed:",
+        "UNKNOWN",
+      );
+      expect(diagnostic.mock.calls.flat().join(" ")).not.toContain(
+        closeError.message,
+      );
+    } finally {
+      sqlite3.Database.prototype.close.mockRestore();
+      sqlite3.Database.prototype.get.mockRestore();
+    }
   });
 });
